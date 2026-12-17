@@ -10,13 +10,17 @@ jobs:
           arduino-cli config init
           arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
           arduino-cli core update-index
-          arduino-cli core install esp32:esp32@3.0.7
+          arduino-cli core install esp32:esp32@3.3.3
           arduino-cli lib install "ArduinoJson@7.3.0" "Async TCP@3.6.0" "LVGL@8.3.10" "SdFat@2.3.0"
       - run: |
           arduino-cli compile \
             --fqbn esp32:esp32:esp32s3:FlashSize=16M,PartitionScheme=app3M_fat9M_16MB,PSRAM=opi,USBMode=hwcdc,CDCOnBoot=cdc \
             --output-dir ./build \
             firmware/JcorpNomadProject
+      - name: Decode Crash Backtrace
+        run: |
+          ADDR2LINE=$(find ~/.arduino15 -name "xtensa-esp32s3-elf-addr2line" | head -n 1)
+          "$ADDR2LINE" -pfiaC -e ./build/JcorpNomadProject.ino.elf 0x4037f4b1 0x4037f479 0x40386a2e 0x40382bc2 0x4037f74e 0x4037fb42 0x420acfa9 0x420a87b3 0x420a7cfd 0x420a817a 0x420a8367 0x420a7df9 0x420a8135 0x420a819a 0x42162e0b 0x4205bf32 0x421608a3 0x420a8435 0x420a616d 0x420a6229 0x420a709d 0x420a66b0
       - name: Append ext-app3 to Partition Table
         run: |
           GEN_PART=$(find ~/.arduino15 -name "gen_esp32part.py" | head -n 1)
