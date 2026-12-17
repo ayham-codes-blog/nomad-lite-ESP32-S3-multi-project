@@ -6890,7 +6890,7 @@ Serial.println("SD Card initialized successfully!");
 
     // create a mutex to serialize SD card access (protect heavy reads/writes)
     if (!sdMutex) {
-      sdMutex = xSemaphoreCreateMutex();
+      sdMutex = xSemaphoreCreateBinary(); xSemaphoreGive(sdMutex);
       if (!indexBuildMutex) indexBuildMutex = xSemaphoreCreateMutex();
       if (!sdMutex) {
         Serial.println("[WARN] sdMutex creation failed; concurrent SD I/O may be unsafe");
