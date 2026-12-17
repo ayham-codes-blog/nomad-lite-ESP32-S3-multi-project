@@ -2691,28 +2691,54 @@ bool deleteRecursive(String path) {
 volatile bool sdErrorFlag            = false;
 unsigned long sdErrorCooldownUntil   = 0;
 
-// Mount as fast as the board will reliably go, stepping down on failure. The last
-// step is 1-bit at 20 MHz, for a board or card that can't do 4-bit.
+// NomadSD is SPI only (1-bit, SCK=13 MISO=9 MOSI=11 CS=10). It picks its own clock: 4 MHz first, and
+// steps down to 2 and 1 MHz by itself if the wiring can't hold it (see NomadSD.cpp). The arguments
+// to begin() below are SD_MMC leftovers that NomadSD ignores.
 static const char *g_sdModeDesc = "not mounted";
+const char *nomadSDModeDesc();
+uint32_t nomadSDMsSinceOk();
+uint32_t nomadSDClockMHz();
 
 bool mountSDCard() {
-  struct { bool oneBit; int khz; const char *desc; } modes[] = {
-    { false, SDMMC_FREQ_HIGHSPEED, "4-bit @ 40MHz" },
-    { false, SDMMC_FREQ_DEFAULT,   "4-bit @ 20MHz" },
-    { true,  SDMMC_FREQ_DEFAULT,   "1-bit @ 20MHz" },
-  };
-  for (unsigned i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
-    if (SD_MMC.begin("/sdcard", modes[i].oneBit, false, modes[i].khz, 12)) {
-      g_sdModeDesc = modes[i].desc;
-      Serial.printf("[SD] Mounted %s (%s)\n", modes[i].desc, NomadSD.fsTypeName());
+  for (int attempt = 1; attempt <= 3; attempt++) {
+    if (SD_MMC.begin("/sdcard", true, false, 4000, 12)) {
+      g_sdModeDesc = nomadSDModeDesc();
+      Serial.printf("[SD] Mounted %s (%s)\n", g_sdModeDesc, NomadSD.fsTypeName());
       return true;
     }
-    Serial.printf("[SD] Mount failed at %s, stepping down\n", modes[i].desc);
+    Serial.printf("[SD] Mount attempt %d failed\n", attempt);
     SD_MMC.end();
-    delay(200);
+    delay(250);
   }
   g_sdModeDesc = "not mounted";
   return false;
+}
+
+// Boot self-check, before any task is running. Makes sure the folders Nomad lists or writes to are
+// there, and prints the card root so a card with a missing or misplaced template is obvious from
+// the serial log (an empty root = the files went into a sub-folder or never arrived).
+static void nomadSDBootCheck() {
+  static const char *const dirs[] = { "/.system-index", "/config", "/Movies", "/Shows", "/Music",
+                                      "/Books", "/Gallery", "/Files", "/Games", "/Cookbook", "/Workshop", nullptr };
+  for (int i = 0; dirs[i]; i++) {
+    if (!SD_MMC.exists(dirs[i])) {
+      const bool ok = SD_MMC.mkdir(dirs[i]);
+      Serial.printf("[SD] %s not on the card, created: %s\n", dirs[i], ok ? "ok" : "FAILED");
+    }
+  }
+  File root = SD_MMC.open("/");
+  if (!root || !root.isDirectory()) { Serial.println("[SD] root folder could not be opened"); return; }
+  Serial.println("[SD] card root:");
+  int n = 0;
+  for (File e = root.openNextFile(); e && n < 60; e = root.openNextFile(), n++) {
+    Serial.printf("[SD]   %s%s  %u\n", e.name(), e.isDirectory() ? "/" : "", (unsigned)e.size());
+    e.close();
+  }
+  root.close();
+  Serial.printf("[SD] %d entries at root (index.html %s, menu.html %s, master.css %s)\n", n,
+                SD_MMC.exists("/index.html") ? "yes" : "NO",
+                SD_MMC.exists("/menu.html") ? "yes" : "NO",
+                SD_MMC.exists("/master.css") ? "yes" : "NO");
 }
 
 // No card at boot: show it on the little screen instead of sitting on "Booting..."
@@ -2764,20 +2790,19 @@ static void nomadCardTick() {
   }
   if (!sdErrorFlag && now - lastLook < 5000) return;
   lastLook = now;
+  // Any block the card served in the last few seconds already proves it is there. Probing it
+  // anyway only adds bus traffic while the web server is using the card.
+  if (!sdErrorFlag && nomadSDMsSinceOk() < 4000) { misses = 0; return; }
   // busy for this long means somebody is reading or writing it: look again next time
   if (sdMutex && xSemaphoreTake(sdMutex, pdMS_TO_TICKS(sdErrorFlag ? 2000 : 250)) != pdTRUE) return;
   uint8_t sector[512] __attribute__((aligned(16)));
+  // readRAW already retries: bus resync, then up to two full card re-inits (the second one at a
+  // slower clock). If it still fails here the card really is not answering.
   bool answered = NomadSD.readRAW(sector, 0);
   if (!answered) {
-    // a failed read is not a pulled card: log why, re-initialise the card once and read again
     uint8_t ec = 0, ed = 0; nomadSDLastError(ec, ed);
-    Serial.printf("[SD] health read failed (err 0x%02X/0x%02X), re-initialising the card\n", ec, ed);
-    if (nomadSDRecover()) {
-      answered = NomadSD.readRAW(sector, 0);
-      Serial.printf("[SD] re-init ok, read %s (recoveries=%u)\n", answered ? "ok" : "still failing", (unsigned)nomadSDRecoveries());
-    } else {
-      Serial.println("[SD] re-init failed");
-    }
+    Serial.printf("[SD] health read failed after recovery (err 0x%02X/0x%02X, %u MHz, recoveries=%u)\n",
+                  ec, ed, (unsigned)nomadSDClockMHz(), (unsigned)nomadSDRecoveries());
   }
   if (answered) {
     if (sdMutex) xSemaphoreGive(sdMutex);
@@ -6457,9 +6482,20 @@ static void sendSdFile(AsyncWebServerRequest *request, const String &filePath, c
     }
     uint64_t size = 0;
     time_t mtime = 0;
+    NomadSDStats statBefore; nomadSDStatsPeek(statBefore);
     const bool ok = SD_MMC.fileStat64(cardPath.c_str(), size, mtime);   // false for a folder too
+    NomadSDStats statAfter; nomadSDStatsPeek(statAfter);
+    // A lookup the card gave read errors in says nothing about the file. 404 is final to a
+    // browser; "busy" makes a page reload itself in 2 s.
+    const bool cardTrouble = !ok && (statAfter.readErrors + statAfter.writeErrors) != (statBefore.readErrors + statBefore.writeErrors);
     if (sdMutex) xSemaphoreGive(sdMutex);
     if (!ok) {
+        if (cardTrouble) {
+            Serial.printf("[Static] card errors while looking up %s, answering busy\n", cardPath.c_str());
+            nomadSendBusy(request, "text/plain", "SD error - retry");
+            return;
+        }
+        Serial.printf("[Static] %s is not on the card\n", cardPath.c_str());
         request->send(404, "text/plain", "File not found");
         return;
     }
@@ -6488,6 +6524,12 @@ static void sendSdFile(AsyncWebServerRequest *request, const String &filePath, c
     }
 
     AsyncWebServerResponse *response = nomadPageResponse(request, cardPath, mime, size);
+    // A null with plenty of heap is a card read that failed (the card recovers itself in ~100 ms):
+    // look again twice before telling the browser to retry.
+    for (int again = 0; !response && again < 2 && ESP.getFreeHeap() > 60000; again++) {
+        vTaskDelay(pdMS_TO_TICKS(80));
+        response = nomadPageResponse(request, cardPath, mime, size);
+    }
     // Same OOM guard as the streaming path
     if (!response) {
         g_counts.busyMemory++;
@@ -6845,7 +6887,7 @@ void setup() {
     delay(200);
 
 
-    webLog("[SYSTEM] Nomad System Captive Portal & SDMMC Online", "info");
+    webLog("[SYSTEM] Nomad System Captive Portal & SPI SD Online", "info");
 
     // WiFi (hotspot OR joining a home network) starts in startNetwork() after
     // loadSettings(): the WiFi Mode choice lives in settings.json on the card,
@@ -6867,6 +6909,7 @@ if (!mountSDCard()) {
 }
 
 Serial.println("SD Card initialized successfully!");
+nomadSDBootCheck();
     {
       // the time saved before the last restart or shutdown: behind by however long Nomad was off
       int64_t saved = 0;

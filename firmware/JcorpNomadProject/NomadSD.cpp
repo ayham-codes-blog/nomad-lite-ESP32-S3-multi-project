@@ -11,6 +11,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "esp_timer.h"
+#include "driver/gpio.h"
 
 using namespace fs;
 
@@ -46,19 +47,107 @@ static inline uint32_t cardErrorsSoFar() { return s_stats.readErrors + s_stats.w
 static SdSpiCard s_spiCard;
 static FsVolume s_vol;
 
+// ---- SPI bus, clock and recovery state ----------------------------------------------------------
+// The card gets its own SPI peripheral (SPI3 / HSPI) so nothing that uses the default `SPI` object
+// (FSPI / SPI2, where display code normally lives) can re-route or reset the SD pins.
+#ifndef NOMAD_SD_SPI_BUS
+#define NOMAD_SD_SPI_BUS HSPI
+#endif
+// First clock tried. The ladder only ever moves toward slower: 4 -> 2 -> 1 MHz.
+#ifndef NOMAD_SD_MHZ_START
+#define NOMAD_SD_MHZ_START 4
+#endif
+static SPIClass s_sdSpi(NOMAD_SD_SPI_BUS);
+static const uint8_t kSdMhz[] = { 4, 2, 1 };
+static const uint8_t kSdMhzN = sizeof(kSdMhz) / sizeof(kSdMhz[0]);
+static uint8_t  s_clkIdx = 0;
+static bool     s_clkInit = false;
+static uint32_t s_sectors = 0;            // cached at init: sectorCount() costs a CMD9 every call
+static uint32_t s_lastOkMs = 0;           // last block read/write that succeeded
+static uint32_t s_noRetryUntil = 0;       // after a failed re-init, fail fast instead of stalling every caller
+static uint32_t s_lastRecoverMs = 0;
+static uint8_t  s_recentRecov = 0;        // full re-inits inside the last minute
+static uint32_t s_recoveries = 0;
+static char     s_modeDesc[40] = "SPI 1-bit (not started)";
+
+// >= 74 clocks with CS high, slow: resyncs a card that was left half way through a command or a
+// multi-block transfer by a glitch on the wires.
+static void busResync() {
+  digitalWrite(CUSTOM_SD_CS, HIGH);
+  s_sdSpi.beginTransaction(SPISettings(400000, MSBFIRST, SPI_MODE0));
+  for (int i = 0; i < 16; i++) s_sdSpi.transfer(0xFF);
+  s_sdSpi.endTransaction();
+}
+
+// Starts the SD card on our SPI pins. Safe to call again after s_spiCard.end(): the bus is torn
+// down and re-attached to OUR pins every time (SdFat's own begin() would use the default pins).
+static bool spiCardBegin() {
+  if (!s_clkInit) {
+    s_clkInit = true;
+    s_clkIdx = 0;
+    while (s_clkIdx + 1 < kSdMhzN && kSdMhz[s_clkIdx] > NOMAD_SD_MHZ_START) s_clkIdx++;
+  }
+  pinMode(CUSTOM_SD_CS, OUTPUT);
+  digitalWrite(CUSTOM_SD_CS, HIGH);
+  for (uint8_t i = s_clkIdx; i < kSdMhzN; i++) {
+    s_sdSpi.end();
+    s_sdSpi.begin(CUSTOM_SD_SCK, CUSTOM_SD_MISO, CUSTOM_SD_MOSI, -1);   // CS is driven by SdFat
+    // pull-up on MISO (applied after the pin is routed): a loose wire then reads as 0xFF, not noise
+    gpio_set_pull_mode((gpio_num_t)CUSTOM_SD_MISO, GPIO_PULLUP_ONLY);
+    delay(10);
+    busResync();
+    SdSpiConfig cfg(CUSTOM_SD_CS, SHARED_SPI, SD_SCK_MHZ(kSdMhz[i]), &s_sdSpi);
+    if (s_spiCard.begin(cfg)) {
+      s_clkIdx = i;
+      s_sectors = s_spiCard.sectorCount();
+      snprintf(s_modeDesc, sizeof(s_modeDesc), "SPI 1-bit @ %uMHz", (unsigned)kSdMhz[i]);
+      s_lastOkMs = millis();
+      return true;
+    }
+    s_spiCard.end();
+    delay(40);
+  }
+  return false;
+}
+
+// One step of the recovery ladder; the caller holds s_lock.
+//   attempt 1: just resync the bus (cheap, fixes a card stuck mid-transfer)
+//   attempt 2: full card re-init at the current clock
+//   attempt 3: full card re-init, one clock step slower
+// Three full re-inits inside a minute also step the clock down, so a marginal wiring harness settles
+// on a speed it can hold instead of re-initialising for ever.
+static bool cardRecoverLocked(int attempt) {
+  const uint32_t now = millis();
+  if ((int32_t)(s_noRetryUntil - now) > 0) return false;
+  if (attempt == 1 && s_cardInited) { busResync(); delay(3); return true; }
+  if (now - s_lastRecoverMs < 60000) s_recentRecov++; else s_recentRecov = 1;
+  s_lastRecoverMs = now;
+  if ((attempt >= 3 || s_recentRecov >= 3) && s_clkIdx + 1 < kSdMhzN) { s_clkIdx++; s_recentRecov = 0; }
+  s_cardInited = false;
+  s_spiCard.end();
+  delay(20);
+  const bool ok = spiCardBegin();
+  s_cardInited = ok;
+  if (ok) s_recoveries++;
+  else s_noRetryUntil = millis() + 2000;
+  return ok;
+}
+
 class SpiCardBlockDev : public FsBlockDeviceInterface {
 public:
   bool isBusy() override { return s_cardInited ? s_spiCard.isBusy() : false; }
   bool readSector(uint32_t sector, uint8_t *dst) override { return readSectors(sector, dst, 1); }
   bool readSectors(uint32_t sector, uint8_t *dst, size_t ns) override {
-    if (!s_cardInited) return false;
+    if (!s_cardInited && !(s_mounted && cardRecoverLocked(2))) return false;
+    if (s_sectors && (uint64_t)sector + ns > s_sectors) return false;      // past the end: not a bus fault
     const int64_t t0 = esp_timer_get_time();
-    bool ok = (ns == 1) ? s_spiCard.readSector(sector, dst) : s_spiCard.readSectors(sector, dst, ns);
-    if (!ok) {
-      vTaskDelay(pdMS_TO_TICKS(2));
-      ok = (ns == 1) ? s_spiCard.readSector(sector, dst) : s_spiCard.readSectors(sector, dst, ns);
+    bool ok = rawRead(sector, dst, ns);
+    for (int attempt = 1; !ok && attempt <= 3; attempt++) {
+      if (!cardRecoverLocked(attempt)) break;
+      ok = rawRead(sector, dst, ns);
       if (ok) s_stats.readRetried++;
     }
+    if (ok) s_lastOkMs = millis();
     const uint32_t us = (uint32_t)(esp_timer_get_time() - t0);
     s_stats.reads++;
     s_stats.sectorsRead += ns;
@@ -72,13 +161,15 @@ public:
   }
   bool writeSector(uint32_t sector, const uint8_t *src) override { return writeSectors(sector, src, 1); }
   bool writeSectors(uint32_t sector, const uint8_t *src, size_t ns) override {
-    if (!s_cardInited) return false;
-    bool ok = (ns == 1) ? s_spiCard.writeSector(sector, src) : s_spiCard.writeSectors(sector, src, ns);
-    if (!ok) {
-      vTaskDelay(pdMS_TO_TICKS(2));
-      ok = (ns == 1) ? s_spiCard.writeSector(sector, src) : s_spiCard.writeSectors(sector, src, ns);
+    if (!s_cardInited && !(s_mounted && cardRecoverLocked(2))) return false;
+    if (s_sectors && (uint64_t)sector + ns > s_sectors) return false;
+    bool ok = rawWrite(sector, src, ns);
+    for (int attempt = 1; !ok && attempt <= 3; attempt++) {
+      if (!cardRecoverLocked(attempt)) break;
+      ok = rawWrite(sector, src, ns);       // rewriting whole sectors is idempotent
       if (ok) s_stats.writeRetried++;
     }
+    if (ok) s_lastOkMs = millis();
     s_stats.writes++;
     s_stats.sectorsWritten += ns;
     if (!ok) {
@@ -87,32 +178,20 @@ public:
     }
     return ok;
   }
-  uint32_t sectorCount() override { return s_cardInited ? s_spiCard.sectorCount() : 0; }
+  uint32_t sectorCount() override { return s_cardInited ? s_sectors : 0; }
   bool syncDevice() override { return s_cardInited ? s_spiCard.syncDevice() : true; }
+private:
+  static bool rawRead(uint32_t sector, uint8_t *dst, size_t ns) {
+    if (!s_cardInited) return false;
+    return (ns == 1) ? s_spiCard.readSector(sector, dst) : s_spiCard.readSectors(sector, dst, ns);
+  }
+  static bool rawWrite(uint32_t sector, const uint8_t *src, size_t ns) {
+    if (!s_cardInited) return false;
+    return (ns == 1) ? s_spiCard.writeSector(sector, src) : s_spiCard.writeSectors(sector, src, ns);
+  }
 };
 
 static SpiCardBlockDev s_dev;
-
-// Starts the SD card on our SPI pins. Safe to call again after s_spiCard.end(): SdFat's end() can
-// release the SPI bus, and its own begin() would then re-open it on the DEFAULT pins (wrong for
-// this board), so our pins are applied again here every time (a no-op if the bus is already up).
-static bool spiCardBegin() {
-  pinMode(CUSTOM_SD_CS, OUTPUT);
-  digitalWrite(CUSTOM_SD_CS, HIGH);
-  pinMode(CUSTOM_SD_MISO, INPUT_PULLUP);          // helps on jumper wires; add an external 10k too
-  SPI.begin(CUSTOM_SD_SCK, CUSTOM_SD_MISO, CUSTOM_SD_MOSI, -1);   // CS is driven by SdFat
-  delay(20);
-  // SHARED_SPI: bus released between commands. 4 MHz first, 2 MHz fallback (jumper wires).
-  SdSpiConfig cfg(CUSTOM_SD_CS, SHARED_SPI, SD_SCK_MHZ(4), &SPI);
-  if (s_spiCard.begin(cfg)) return true;
-  s_spiCard.end();
-  delay(50);
-  SPI.begin(CUSTOM_SD_SCK, CUSTOM_SD_MISO, CUSTOM_SD_MOSI, -1);
-  SdSpiConfig cfgSlow(CUSTOM_SD_CS, SHARED_SPI, SD_SCK_MHZ(2), &SPI);
-  if (s_spiCard.begin(cfgSlow)) return true;
-  s_spiCard.end();
-  return false;
-}
 
 static bool cardInit(bool, int) {
   if (s_cardInited) return true;
@@ -242,7 +321,8 @@ public:
   FileImplPtr open(const char *path, const char *mode, const bool create) override {
     FsLockGuard lk; if (!s_mounted) return FileImplPtr();
     String p = normalizePath(path); oflag_t of = modeToOflag(mode);
-    if ((of & O_CREAT) && create) {
+    (void)create;
+    if (of & O_CREAT) {   // a write always makes its folder (the library default is create=false)
       int idx = p.lastIndexOf('/');
       if (idx > 0) { String parent = p.substring(0, idx); if (!s_vol.exists(parent.c_str())) s_vol.mkdir(parent.c_str(), true); }
     }
@@ -286,13 +366,13 @@ bool NomadSDFS::begin(const char *mp, bool m1, bool, int f, uint8_t) {
 bool NomadSDFS::beginRaw(bool m1, int f) { ensureLock(); FsLockGuard lk; return cardInit(m1, f); }
 void NomadSDFS::end() { FsLockGuard lk; s_mounted = false; if (s_cardInited) { s_cardInited = false; s_spiCard.end(); _impl->mountpoint(NULL); } }
 sdcard_type_t NomadSDFS::cardType() { FsLockGuard lk; return s_cardInited ? CARD_SDHC : CARD_NONE; }
-uint64_t NomadSDFS::cardSize() { FsLockGuard lk; return s_cardInited ? (uint64_t)s_spiCard.sectorCount() * 512ULL : 0; }
+uint64_t NomadSDFS::cardSize() { FsLockGuard lk; return s_cardInited ? (uint64_t)s_sectors * 512ULL : 0; }
 uint64_t NomadSDFS::totalBytes() { FsLockGuard lk; return s_mounted ? (uint64_t)s_vol.clusterCount() * s_vol.sectorsPerCluster() * 512ULL : 0; }
 uint64_t NomadSDFS::usedBytes() { FsLockGuard lk; if (!s_mounted) return 0; int32_t fc = s_vol.freeClusterCount(); return fc < 0 ? 0 : ((uint64_t)s_vol.clusterCount() - fc) * s_vol.sectorsPerCluster() * 512ULL; }
 bool NomadSDFS::exFatUsedSliced(uint64_t &usedOut, SemaphoreHandle_t) { usedOut = usedBytes(); return s_mounted; }
 TaskHandle_t NomadSDFS::lockHolder() { return s_lock ? xSemaphoreGetMutexHolder(s_lock) : nullptr; }
 int NomadSDFS::sectorSize() { return s_cardInited ? 512 : 0; }
-int NomadSDFS::numSectors() { return s_cardInited ? (int)s_spiCard.sectorCount() : 0; }
+int NomadSDFS::numSectors() { return s_cardInited ? (int)s_sectors : 0; }
 bool NomadSDFS::readRAW(uint8_t *b, uint32_t s) { FsLockGuard lk; return s_dev.readSector(s, b); }
 bool NomadSDFS::writeRAW(uint8_t *b, uint32_t s) { FsLockGuard lk; return s_dev.writeSector(s, b); }
 bool NomadSDFS::readRAWMulti(uint8_t *b, uint32_t s, size_t c) { FsLockGuard lk; return s_dev.readSectors(s, b, c); }
@@ -315,23 +395,21 @@ void nomadSDStatsPeek(NomadSDStats &out) { out = s_stats; }
 void nomadSDStats(NomadSDStats &out) { FsLockGuard lk; out = s_stats; }
 bool nomadSDCardInfo(NomadSDCardInfo &out) {
   FsLockGuard lk; memset(&out, 0, sizeof(out)); if (!s_cardInited) return false;
-  out.ok = true; out.bytes = NomadSD.cardSize(); out.freqKhz = 4000; out.busWidth = 1; out.sdhc = true; return true;
+  out.ok = true; out.bytes = NomadSD.cardSize(); out.freqKhz = (uint32_t)kSdMhz[s_clkIdx] * 1000; out.busWidth = 1; out.sdhc = true; return true;
 }
 
 // Re-initialise the card without dropping the mounted volume (open files and caches stay valid).
-static uint32_t s_recoveries = 0;
+// The block layer already runs this ladder on every failed read or write; this is for the health check.
 bool nomadSDRecover() {
   FsLockGuard lk;
   if (!s_mounted) return false;
-  s_cardInited = false;
-  s_spiCard.end();
-  delay(30);
-  const bool ok = spiCardBegin();
-  s_cardInited = ok;
-  if (ok) s_recoveries++;
-  return ok;
+  return cardRecoverLocked(2);
 }
 uint32_t nomadSDRecoveries() { return s_recoveries; }
+const char *nomadSDModeDesc() { return s_modeDesc; }
+uint32_t nomadSDClockMHz() { return kSdMhz[s_clkIdx]; }
+// ms since a block read or write last succeeded (0xFFFFFFFF = never). Activity proves the card is there.
+uint32_t nomadSDMsSinceOk() { return s_lastOkMs ? (uint32_t)(millis() - s_lastOkMs) : 0xFFFFFFFFu; }
 void nomadSDLastError(uint8_t &code, uint8_t &data) {
   FsLockGuard lk;
   code = s_spiCard.errorCode();
