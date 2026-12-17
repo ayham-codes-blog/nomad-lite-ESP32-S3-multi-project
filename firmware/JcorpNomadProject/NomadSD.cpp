@@ -158,7 +158,6 @@ size_t NomadFile64::readAt(uint64_t pos, uint8_t *buf, size_t len) {
   FsFile *f = h2f(_h); if (f->curPosition() != pos && !f->seekSet(pos)) return 0;
   int n = f->read(buf, len); return n < 0 ? 0 : (size_t)n;
 }
-
 class NomadFileImpl : public FileImpl {
 public:
   NomadFileImpl(FsFile f, const String &fullPath, bool append = false) : _f(std::move(f)), _path(fullPath), _append(append) {
@@ -198,7 +197,7 @@ public:
     FsLockGuard lk; if (!_f.isOpen() || !_f.isDir()) return FileImplPtr();
     FsFile child; if (!child.openNext(&_f, O_RDONLY)) return FileImplPtr();
     char nbuf[512] = {0}; child.getName(nbuf, sizeof(nbuf));
-    return std::make_shared<NomadFileImpl>(std::move(child), (_path == "/") ? String("/") + nbuf : _path + "/" + nbuf);
+    return FileImplPtr(new NomadFileImpl(std::move(child), (_path == "/") ? String("/") + nbuf : _path + "/" + nbuf));
   }
   boolean seekDir(long position) override { FsLockGuard lk; return _f.isOpen() && _f.isDir() && _f.seekSet((uint64_t)position); }
   String getNextFileName(void) override { return getNextFileName(nullptr); }
@@ -217,48 +216,49 @@ private:
 
 class NomadFSImpl : public FSImpl {
 public:
-FileImplPtr open(const char *path, const char *mode, const bool create) override {
-FsLockGuard lk; if (!s_mounted) return FileImplPtr();
-String p = normalizePath(path); oflag_t of = modeToOflag(mode);
-if ((of & O_CREAT) && create) {
-int idx = p.lastIndexOf('/');
-if (idx > 0) { String parent = p.substring(0, idx); if (!s_vol.exists(parent.c_str())) s_vol.mkdir(parent.c_str(), true); }
-}
-FsFile f = s_vol.open(p.c_str(), of);
-if (!f.isOpen()) return FileImplPtr();
-if (of & O_TRUNC) s_volFull = false;
-return std::make_shared(std::move(f), p, (of & O_APPEND) != 0);
-}
-bool exists(const char *path) override { FsLockGuard lk; if (!s_mounted) return false; String p = normalizePath(path); return (p == "/") ? true : s_vol.exists(p.c_str()); }
-bool rename(const char *a, const char *b) override { FsLockGuard lk; return s_mounted && s_vol.rename(normalizePath(a).c_str(), normalizePath(b).c_str()); }
-bool remove(const char *path) override {
-FsLockGuard lk; if (!s_mounted) return false;
-FsFile f; if (!f.open(&s_vol, normalizePath(path).c_str(), O_WRONLY)) return false;
-bool held = f.dataLength() > 0; if (!f.remove()) { f.close(); return false; }
-if (held) s_volFull = false; return true;
-}
-bool mkdir(const char *path) override {
-FsLockGuard lk; if (!s_mounted) return false; String p = normalizePath(path);
-if (s_vol.exists(p.c_str())) { FsFile f = s_vol.open(p.c_str(), O_RDONLY); bool d = f.isOpen() && f.isDir(); f.close(); return d; }
-if (s_volFull) { s_fullRefused++; return false; }
-return s_vol.mkdir(p.c_str(), true);
-}
-bool rmdir(const char *path) override { FsLockGuard lk; if (!s_mounted || !s_vol.rmdir(normalizePath(path).c_str())) return false; s_volFull = false; return true; }
+  FileImplPtr open(const char *path, const char *mode, const bool create) override {
+    FsLockGuard lk; if (!s_mounted) return FileImplPtr();
+    String p = normalizePath(path); oflag_t of = modeToOflag(mode);
+    if ((of & O_CREAT) && create) {
+      int idx = p.lastIndexOf('/');
+      if (idx > 0) { String parent = p.substring(0, idx); if (!s_vol.exists(parent.c_str())) s_vol.mkdir(parent.c_str(), true); }
+    }
+    FsFile f = s_vol.open(p.c_str(), of);
+    if (!f.isOpen()) return FileImplPtr();
+    if (of & O_TRUNC) s_volFull = false;
+    return FileImplPtr(new NomadFileImpl(std::move(f), p, (of & O_APPEND) != 0));
+  }
+  bool exists(const char *path) override { FsLockGuard lk; if (!s_mounted) return false; String p = normalizePath(path); return (p == "/") ? true : s_vol.exists(p.c_str()); }
+  bool rename(const char *a, const char *b) override { FsLockGuard lk; return s_mounted && s_vol.rename(normalizePath(a).c_str(), normalizePath(b).c_str()); }
+  bool remove(const char *path) override {
+    FsLockGuard lk; if (!s_mounted) return false;
+    FsFile f; if (!f.open(&s_vol, normalizePath(path).c_str(), O_WRONLY)) return false;
+    bool held = f.dataLength() > 0; if (!f.remove()) { f.close(); return false; }
+    if (held) s_volFull = false; return true;
+  }
+  bool mkdir(const char *path) override {
+    FsLockGuard lk; if (!s_mounted) return false; String p = normalizePath(path);
+    if (s_vol.exists(p.c_str())) { FsFile f = s_vol.open(p.c_str(), O_RDONLY); bool d = f.isOpen() && f.isDir(); f.close(); return d; }
+    if (s_volFull) { s_fullRefused++; return false; }
+    return s_vol.mkdir(p.c_str(), true);
+  }
+  bool rmdir(const char *path) override { FsLockGuard lk; if (!s_mounted || !s_vol.rmdir(normalizePath(path).c_str())) return false; s_volFull = false; return true; }
 };
+
 NomadSDFS::NomadSDFS() : FS(FSImplPtr(new NomadFSImpl())) {}
 uint64_t NomadSDFS::fileSize64(const char *path) { FsLockGuard lk; if (!s_mounted) return 0; FsFile f; if (!f.open(&s_vol, normalizePath(path).c_str(), O_RDONLY)) return 0; uint64_t sz = f.isDir() ? 0 : f.fileSize(); f.close(); return sz; }
 bool NomadSDFS::fileStat64(const char *path, uint64_t &size, time_t &mtime) {
-FsLockGuard lk; if (!s_mounted) return false; FsFile f; if (!f.open(&s_vol, normalizePath(path).c_str(), O_RDONLY)) return false;
-bool file = !f.isDir(); uint16_t d = 0, t = 0; size = file ? f.fileSize() : 0; mtime = (file && f.getModifyDateTime(&d, &t)) ? fatToUnixTime(d, t) : 0; f.close(); return file;
+  FsLockGuard lk; if (!s_mounted) return false; FsFile f; if (!f.open(&s_vol, normalizePath(path).c_str(), O_RDONLY)) return false;
+  bool file = !f.isDir(); uint16_t d = 0, t = 0; size = file ? f.fileSize() : 0; mtime = (file && f.getModifyDateTime(&d, &t)) ? fatToUnixTime(d, t) : 0; f.close(); return file;
 }
 bool NomadSDFS::setPins(int, int, int, int, int, int) { return true; }
 bool NomadSDFS::begin(const char *mp, bool m1, bool, int f, uint8_t) {
-if (!s_lock) s_lock = xSemaphoreCreateRecursiveMutex();
-FsLockGuard lk; if (s_mounted) return true; s_cardAnswered = false;
-if (!cardInit(m1, f)) return false;
-s_cardAnswered = true; FsDateTime::setCallback(nomadDateTimeCallback);
-if (!s_vol.begin(&s_dev, true, 1) && !s_vol.begin(&s_dev, true, 0)) return false;
-s_mounted = true; s_volFull = false; _impl->mountpoint(mp); return true;
+  if (!s_lock) s_lock = xSemaphoreCreateRecursiveMutex();
+  FsLockGuard lk; if (s_mounted) return true; s_cardAnswered = false;
+  if (!cardInit(m1, f)) return false;
+  s_cardAnswered = true; FsDateTime::setCallback(nomadDateTimeCallback);
+  if (!s_vol.begin(&s_dev, true, 1) && !s_vol.begin(&s_dev, true, 0)) return false;
+  s_mounted = true; s_volFull = false; _impl->mountpoint(mp); return true;
 }
 bool NomadSDFS::beginRaw(bool m1, int f) { if (!s_lock) s_lock = xSemaphoreCreateRecursiveMutex(); FsLockGuard lk; return cardInit(m1, f); }
 void NomadSDFS::end() { FsLockGuard lk; s_mounted = false; if (s_cardInited) { s_cardInited = false; s_spiCard.end(); _impl->mountpoint(NULL); } }
@@ -281,16 +281,16 @@ bool nomadSDCardAnswered() { return s_cardAnswered; }
 bool nomadSDFull() { return s_volFull; }
 uint32_t nomadSDFullRefused() { return s_fullRefused; }
 bool NomadSDFS::reserve(const char *path, uint32_t bytes) {
-FsLockGuard lk; if (!s_mounted || s_volFull) return false;
-String p = normalizePath(path); if (s_vol.exists(p.c_str())) return false;
-FsFile f = s_vol.open(p.c_str(), O_RDWR | O_CREAT | O_EXCL); if (!f.isOpen()) return false;
-bool ok = f.preAllocate(bytes); f.close(); if (!ok) s_vol.remove(p.c_str()); return ok;
+  FsLockGuard lk; if (!s_mounted || s_volFull) return false;
+  String p = normalizePath(path); if (s_vol.exists(p.c_str())) return false;
+  FsFile f = s_vol.open(p.c_str(), O_RDWR | O_CREAT | O_EXCL); if (!f.isOpen()) return false;
+  bool ok = f.preAllocate(bytes); f.close(); if (!ok) s_vol.remove(p.c_str()); return ok;
 }
 void nomadSDWatchBegin() { s_watchErrors = 0; s_watchTask = xTaskGetCurrentTaskHandle(); }
 uint32_t nomadSDWatchEnd() { s_watchTask = nullptr; return s_watchErrors; }
 void nomadSDStatsPeek(NomadSDStats &out) { out = s_stats; }
 void nomadSDStats(NomadSDStats &out) { FsLockGuard lk; out = s_stats; }
 bool nomadSDCardInfo(NomadSDCardInfo &out) {
-FsLockGuard lk; memset(&out, 0, sizeof(out)); if (!s_cardInited) return false;
-out.ok = true; out.bytes = cardSize(); out.freqKhz = 20000; out.busWidth = 1; out.sdhc = true; return true;
+  FsLockGuard lk; memset(&out, 0, sizeof(out)); if (!s_cardInited) return false;
+  out.ok = true; out.bytes = cardSize(); out.freqKhz = 20000; out.busWidth = 1; out.sdhc = true; return true;
 }
