@@ -1,5 +1,12 @@
 name: Build Nomad MultiBoot for ESP32-S3
-on: [push, workflow_dispatch]
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      backtrace:
+        description: "Paste the crash log here (Backtrace: / PC / EXCVADDR lines)"
+        required: false
+        default: ""
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -20,11 +27,16 @@ jobs:
       - name: Check app fits ext-app3 (3 MB)
         run: |
           SZ=$(stat -c%s ./build/JcorpNomadProject.ino.bin); echo "app size $SZ / 3145728"; test $SZ -le 3145728
-      - name: Decode Crash Backtrace
+      - name: Decode crash log
         continue-on-error: true
+        env:
+          CRASH: ${{ github.event.inputs.backtrace }}
         run: |
           ADDR2LINE=$(find ~/.arduino15 -name "xtensa-esp32s3-elf-addr2line" | head -n 1)
-          "$ADDR2LINE" -pfiaC -e ./build/JcorpNomadProject.ino.elf 0x4037f4b1 0x4037f479 0x40386a2e 0x40382bc2 0x4037f74e 0x4037fb42 0x420acfa9 0x420a87b3 0x420a7cfd 0x420a817a 0x420a8367 0x420a7df9 0x420a8135 0x420a819a 0x42162e0b 0x4205bf32 0x421608a3 0x420a8435 0x420a616d 0x420a6229 0x420a709d 0x420a66b0
+          ADDRS=$(echo "$CRASH" | grep -oE '0x4[0-9a-fA-F]{7}' | sort -u | tr '\n' ' ')
+          if [ -z "$ADDRS" ]; then echo "No crash addresses pasted, skipping."; exit 0; fi
+          echo "Decoding: $ADDRS"
+          "$ADDR2LINE" -pfiaC -e ./build/JcorpNomadProject.ino.elf $ADDRS
       - name: Append ext-app3 to Partition Table
         run: |
           GEN_PART=$(find ~/.arduino15 -name "gen_esp32part.py" | head -n 1)
@@ -32,12 +44,34 @@ jobs:
           LAST_OTA=$(grep -oE 'ota_[0-9]+' partitions.csv | tail -n 1 | cut -d'_' -f2)
           NEXT_OTA=$((LAST_OTA + 1))
           echo "ext-app3, app, ota_${NEXT_OTA}, 0x9C0000, 0x300000," >> partitions.csv
+          python3 - <<'PY'
+          def num(t):
+              t = t.strip().upper()
+              if t.endswith('K'): return int(t[:-1], 0) * 1024
+              if t.endswith('M'): return int(t[:-1], 0) * 1024 * 1024
+              return int(t, 0)
+          end, has = 0, False
+          for l in open('partitions.csv'):
+              l = l.strip()
+              if not l or l.startswith('#'): continue
+              f = [x.strip() for x in l.split(',')]
+              if len(f) < 5: continue
+              if f[1] == 'data' and f[2] == 'coredump': has = True
+              end = max(end, num(f[3]) + num(f[4]))
+          start = (end + 0xFFF) & ~0xFFF
+          if has:
+              print('coredump partition already present')
+          elif start + 0x10000 <= 0x1000000:
+              open('partitions.csv', 'a').write('coredump, data, coredump, 0x%X, 0x10000,\n' % start)
+              print('added coredump partition at 0x%X' % start)
+          else:
+              print('NO ROOM for a coredump partition (table ends at 0x%X)' % end)
+          PY
           python3 "$GEN_PART" partitions.csv ./build/partitions_new.bin
       - uses: actions/upload-artifact@v4
         with:
           name: Nomad-MultiBoot-Files
           path: |
             ./build/*.ino.bin
-            ./build/*.ino.elf
             ./build/partitions_new.bin
             
