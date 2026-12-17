@@ -281,14 +281,14 @@ bool NomadSDFS::begin(const char *mp, bool m1, bool, int f, uint8_t) {
   if (!s_vol.begin(&s_dev, true, 1) && !s_vol.begin(&s_dev, true, 0)) return false;
   s_mounted = true; s_volFull = false; _impl->mountpoint(mp); return true;
 }
-bool NomadSDFS::beginRaw(bool m1, int f) { if (!s_lock) { s_lock = xSemaphoreCreateBinary(); xSemaphoreGive(s_lock); FsLockGuard lk; return cardInit(m1, f); }
+bool NomadSDFS::beginRaw(bool m1, int f) { if (!s_lock) { s_lock = xSemaphoreCreateBinary(); xSemaphoreGive(s_lock); } FsLockGuard lk; return cardInit(m1, f); }
 void NomadSDFS::end() { FsLockGuard lk; s_mounted = false; if (s_cardInited) { s_cardInited = false; s_spiCard.end(); _impl->mountpoint(NULL); } }
 sdcard_type_t NomadSDFS::cardType() { FsLockGuard lk; return s_cardInited ? CARD_SDHC : CARD_NONE; }
 uint64_t NomadSDFS::cardSize() { FsLockGuard lk; return s_cardInited ? (uint64_t)s_spiCard.sectorCount() * 512ULL : 0; }
 uint64_t NomadSDFS::totalBytes() { FsLockGuard lk; return s_mounted ? (uint64_t)s_vol.clusterCount() * s_vol.sectorsPerCluster() * 512ULL : 0; }
 uint64_t NomadSDFS::usedBytes() { FsLockGuard lk; if (!s_mounted) return 0; int32_t fc = s_vol.freeClusterCount(); return fc < 0 ? 0 : ((uint64_t)s_vol.clusterCount() - fc) * s_vol.sectorsPerCluster() * 512ULL; }
 bool NomadSDFS::exFatUsedSliced(uint64_t &usedOut, SemaphoreHandle_t) { usedOut = usedBytes(); return s_mounted; }
-TaskHandle_t NomadSDFS::lockHolder() { return s_lock ? xSemaphoreGetMutexHolder(s_lock) : nullptr; }
+TaskHandle_t NomadSDFS::lockHolder() { return s_lockOwner; }
 int NomadSDFS::sectorSize() { return s_cardInited ? 512 : 0; }
 int NomadSDFS::numSectors() { return s_cardInited ? (int)s_spiCard.sectorCount() : 0; }
 bool NomadSDFS::readRAW(uint8_t *b, uint32_t s) { FsLockGuard lk; return s_dev.readSector(s, b); }
