@@ -6747,9 +6747,10 @@ static String nomadUploadTarget(AsyncWebServerRequest *request, const String &fi
 #ifndef NOMAD_CRASH_WINDOW_SEC
 #define NOMAD_CRASH_WINDOW_SEC 300
 #endif
-static void nomadReturnToLauncher() {
+static void nomadReturnToLauncher(const char *why) {
   const esp_partition_t *lp = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, NULL);
-  if (lp) esp_ota_set_boot_partition(lp);
+  const esp_err_t e = lp ? esp_ota_set_boot_partition(lp) : ESP_ERR_NOT_FOUND;
+  Serial.printf("[BOOT] next boot = launcher (%s) err=%d uptime=%lus\n", why, (int)e, (unsigned long)(millis() / 1000));
 }
 
 void setup() {
@@ -6776,6 +6777,11 @@ void setup() {
       }
       Serial.printf("[BOOT] reset_reason=%d (%s)  freeHeap=%u  minEverHeap=%u\n",
                     (int)rr, n, (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap());
+    }
+    {
+      const esp_partition_t *run = esp_ota_get_running_partition();
+      const esp_partition_t *nxt = esp_ota_get_boot_partition();
+      Serial.printf("[BOOT] running=%s next_boot=%s window=%ds\n", run ? run->label : "?", nxt ? nxt->label : "?", (int)NOMAD_CRASH_WINDOW_SEC);
     }
     pinMode(BOOT_BUTTON_PIN, INPUT_PULLUP);
 
@@ -6813,7 +6819,8 @@ void setup() {
       const esp_reset_reason_t rr0 = esp_reset_reason();
       const bool crashed = rr0 == ESP_RST_PANIC || rr0 == ESP_RST_INT_WDT || rr0 == ESP_RST_TASK_WDT ||
                            rr0 == ESP_RST_WDT || rr0 == ESP_RST_BROWNOUT;
-      if (crashed || NOMAD_CRASH_WINDOW_SEC <= 0) nomadReturnToLauncher();
+      if (crashed) nomadReturnToLauncher("after crash restart");
+      else if (NOMAD_CRASH_WINDOW_SEC <= 0) nomadReturnToLauncher("window off");
     }
     ui_init();
     mainInit();
@@ -9010,7 +9017,7 @@ void loop() {
     g_beatLoop = millis();
     {   // window over without a crash: RST goes to Retro-Go from now on
       static bool launcherSet = false;
-      if (!launcherSet && millis() > (uint32_t)NOMAD_CRASH_WINDOW_SEC * 1000UL) { launcherSet = true; nomadReturnToLauncher(); }
+      if (!launcherSet && millis() > (uint32_t)NOMAD_CRASH_WINDOW_SEC * 1000UL) { launcherSet = true; nomadReturnToLauncher("window over"); }
     }
 #if NOMAD_BENCH
     if (g_benchHang == 1) for (;;) delay(1000);        // /bench/fault?hang=1
