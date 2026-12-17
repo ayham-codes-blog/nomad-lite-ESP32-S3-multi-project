@@ -10,7 +10,7 @@ jobs:
           arduino-cli config init
           arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
           arduino-cli core update-index
-          arduino-cli core install esp32:esp32@3.3.3
+          arduino-cli core install esp32:esp32@3.0.7
           arduino-cli lib install "ArduinoJson@7.3.0" "Async TCP@3.6.0" "LVGL@8.3.10" "SdFat@2.3.0"
       - run: |
           arduino-cli compile \
