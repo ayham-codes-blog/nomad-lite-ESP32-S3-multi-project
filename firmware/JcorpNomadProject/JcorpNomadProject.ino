@@ -57,6 +57,7 @@ extern "C" void nomadTcpPcbStats(uint32_t *now, uint32_t *peak, uint32_t *atCap,
 #include "esp32-hal-tinyusb.h"  // usb_persist_restart, for getting into ROM download mode
 #include "usb_mode.h"
 #include "boot_mode.h" // library for firmware switching
+#include <esp_ota_ops.h>
 #include "freertos/idf_additions.h"   // xTaskCreatePinnedToCoreWithCaps / vTaskDeleteWithCaps
 
 
