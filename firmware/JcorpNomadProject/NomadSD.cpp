@@ -93,24 +93,30 @@ public:
 
 static SpiCardBlockDev s_dev;
 
-static bool cardInit(bool, int) {
-  if (s_cardInited) return true;
+// Starts the SD card on our SPI pins. Safe to call again after s_spiCard.end(): SdFat's end() can
+// release the SPI bus, and its own begin() would then re-open it on the DEFAULT pins (wrong for
+// this board), so our pins are applied again here every time (a no-op if the bus is already up).
+static bool spiCardBegin() {
   pinMode(CUSTOM_SD_CS, OUTPUT);
   digitalWrite(CUSTOM_SD_CS, HIGH);
   pinMode(CUSTOM_SD_MISO, INPUT_PULLUP);          // helps on jumper wires; add an external 10k too
-  SPI.begin(CUSTOM_SD_SCK, CUSTOM_SD_MISO, CUSTOM_SD_MOSI, -1);   // CS is driven by SdFat, not the SPI peripheral
+  SPI.begin(CUSTOM_SD_SCK, CUSTOM_SD_MISO, CUSTOM_SD_MOSI, -1);   // CS is driven by SdFat
+  delay(20);
+  // SHARED_SPI: bus released between commands. 4 MHz first, 2 MHz fallback (jumper wires).
+  SdSpiConfig cfg(CUSTOM_SD_CS, SHARED_SPI, SD_SCK_MHZ(4), &SPI);
+  if (s_spiCard.begin(cfg)) return true;
+  s_spiCard.end();
   delay(50);
-  // SHARED_SPI: bus is released between commands. 8 MHz first, 4 MHz fallback (jumper wires).
-  SdSpiConfig cfg(CUSTOM_SD_CS, SHARED_SPI, SD_SCK_MHZ(8), &SPI);
-  if (!s_spiCard.begin(cfg)) {
-    s_spiCard.end();
-    delay(50);
-    SdSpiConfig cfgSlow(CUSTOM_SD_CS, SHARED_SPI, SD_SCK_MHZ(4), &SPI);
-    if (!s_spiCard.begin(cfgSlow)) {
-      s_spiCard.end();
-      return false;
-    }
-  }
+  SPI.begin(CUSTOM_SD_SCK, CUSTOM_SD_MISO, CUSTOM_SD_MOSI, -1);
+  SdSpiConfig cfgSlow(CUSTOM_SD_CS, SHARED_SPI, SD_SCK_MHZ(2), &SPI);
+  if (s_spiCard.begin(cfgSlow)) return true;
+  s_spiCard.end();
+  return false;
+}
+
+static bool cardInit(bool, int) {
+  if (s_cardInited) return true;
+  if (!spiCardBegin()) return false;
   s_cardInited = true;
   return true;
 }
@@ -309,5 +315,25 @@ void nomadSDStatsPeek(NomadSDStats &out) { out = s_stats; }
 void nomadSDStats(NomadSDStats &out) { FsLockGuard lk; out = s_stats; }
 bool nomadSDCardInfo(NomadSDCardInfo &out) {
   FsLockGuard lk; memset(&out, 0, sizeof(out)); if (!s_cardInited) return false;
-  out.ok = true; out.bytes = NomadSD.cardSize(); out.freqKhz = 8000; out.busWidth = 1; out.sdhc = true; return true;
+  out.ok = true; out.bytes = NomadSD.cardSize(); out.freqKhz = 4000; out.busWidth = 1; out.sdhc = true; return true;
+}
+
+// Re-initialise the card without dropping the mounted volume (open files and caches stay valid).
+static uint32_t s_recoveries = 0;
+bool nomadSDRecover() {
+  FsLockGuard lk;
+  if (!s_mounted) return false;
+  s_cardInited = false;
+  s_spiCard.end();
+  delay(30);
+  const bool ok = spiCardBegin();
+  s_cardInited = ok;
+  if (ok) s_recoveries++;
+  return ok;
+}
+uint32_t nomadSDRecoveries() { return s_recoveries; }
+void nomadSDLastError(uint8_t &code, uint8_t &data) {
+  FsLockGuard lk;
+  code = s_spiCard.errorCode();
+  data = s_spiCard.errorData();
 }
