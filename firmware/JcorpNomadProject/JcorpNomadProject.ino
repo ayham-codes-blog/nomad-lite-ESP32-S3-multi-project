@@ -6796,7 +6796,7 @@ void setup() {
 
     screenBegin();
 const esp_partition_t *launcher = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, NULL);
-if (launcher) esp_ota_set_boot_partition(launcher) 
+if (launcher) esp_ota_set_boot_partition(launcher); 
     ui_init();
     mainInit();
     statusInit();
