@@ -6739,6 +6739,19 @@ static String nomadUploadTarget(AsyncWebServerRequest *request, const String &fi
   return fullPath;
 }
 
+// ---- crash-report window (temporary debugging aid) ----
+// Until Nomad has run this many seconds, the board is NOT told to boot Retro-Go next, so a
+// crash restarts Nomad itself, which reads/prints the crash report. After a crash restart, or
+// once the window has passed, the boot target is set back to the launcher (ota_0), so RST
+// returns to Retro-Go. Set to 0 for the old behaviour (launcher right away, no crash report).
+#ifndef NOMAD_CRASH_WINDOW_SEC
+#define NOMAD_CRASH_WINDOW_SEC 300
+#endif
+static void nomadReturnToLauncher() {
+  const esp_partition_t *lp = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, NULL);
+  if (lp) esp_ota_set_boot_partition(lp);
+}
+
 void setup() {
     Serial.begin(115200);
     delay(100);
@@ -6796,9 +6809,11 @@ void setup() {
 
 
     screenBegin();
-    {   // pressing RST returns to the Retro-Go launcher (ota_0 @ 0x10000)
-      const esp_partition_t *lp = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, NULL);
-      if (lp) esp_ota_set_boot_partition(lp);
+    {   // back to Retro-Go: at once after a crash restart (report already read below), or when the window is 0
+      const esp_reset_reason_t rr0 = esp_reset_reason();
+      const bool crashed = rr0 == ESP_RST_PANIC || rr0 == ESP_RST_INT_WDT || rr0 == ESP_RST_TASK_WDT ||
+                           rr0 == ESP_RST_WDT || rr0 == ESP_RST_BROWNOUT;
+      if (crashed || NOMAD_CRASH_WINDOW_SEC <= 0) nomadReturnToLauncher();
     }
     ui_init();
     mainInit();
@@ -8993,6 +9008,10 @@ server.on("/api/wifi-scan", HTTP_GET, [](AsyncWebServerRequest *request){
 
 void loop() {
     g_beatLoop = millis();
+    {   // window over without a crash: RST goes to Retro-Go from now on
+      static bool launcherSet = false;
+      if (!launcherSet && millis() > (uint32_t)NOMAD_CRASH_WINDOW_SEC * 1000UL) { launcherSet = true; nomadReturnToLauncher(); }
+    }
 #if NOMAD_BENCH
     if (g_benchHang == 1) for (;;) delay(1000);        // /bench/fault?hang=1
 #endif
