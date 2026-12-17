@@ -2741,6 +2741,10 @@ static void sdBootHalt(const char *msg) {
 // are answered "busy", and when a card mounts again the board restarts and comes back clean.
 volatile bool g_cardLost = false;
 
+bool nomadSDRecover();
+uint32_t nomadSDRecoveries();
+void nomadSDLastError(uint8_t &code, uint8_t &data);
+
 static void nomadCardTick() {
   static uint32_t lastLook = 0;
   static int misses = 0;
@@ -2763,14 +2767,25 @@ static void nomadCardTick() {
   // busy for this long means somebody is reading or writing it: look again next time
   if (sdMutex && xSemaphoreTake(sdMutex, pdMS_TO_TICKS(sdErrorFlag ? 2000 : 250)) != pdTRUE) return;
   uint8_t sector[512] __attribute__((aligned(16)));
-  const bool answered = NomadSD.readRAW(sector, 0);
+  bool answered = NomadSD.readRAW(sector, 0);
+  if (!answered) {
+    // a failed read is not a pulled card: log why, re-initialise the card once and read again
+    uint8_t ec = 0, ed = 0; nomadSDLastError(ec, ed);
+    Serial.printf("[SD] health read failed (err 0x%02X/0x%02X), re-initialising the card\n", ec, ed);
+    if (nomadSDRecover()) {
+      answered = NomadSD.readRAW(sector, 0);
+      Serial.printf("[SD] re-init ok, read %s (recoveries=%u)\n", answered ? "ok" : "still failing", (unsigned)nomadSDRecoveries());
+    } else {
+      Serial.println("[SD] re-init failed");
+    }
+  }
   if (answered) {
     if (sdMutex) xSemaphoreGive(sdMutex);
     misses = 0;
     sdErrorFlag = false;           // the open that failed was a one-off
     return;
   }
-  if (++misses < 2) {
+  if (++misses < 4) {      // four failed looks, each after a card re-init, before "gone"
     if (sdMutex) xSemaphoreGive(sdMutex);
     lastLook = now - 4000;         // once more in a second
     return;
