@@ -14,7 +14,7 @@ jobs:
           arduino-cli lib install "ArduinoJson@7.3.0" "Async TCP@3.6.0" "LVGL@8.3.10" "SdFat@2.3.0"
       - run: |
           arduino-cli compile \
-            --fqbn esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi,CDCOnBoot=cdc \
+            --fqbn esp32:esp32:esp32s3:FlashSize=16M,PartitionScheme=app3M_fat9M_16MB,PSRAM=opi,CDCOnBoot=cdc \
             --output-dir ./build \
             firmware/JcorpNomadProject
       - name: Append ext-app3 to Partition Table
@@ -23,7 +23,7 @@ jobs:
           python3 "$GEN_PART" "esp32-s3-0x8000-4KB (last).bin" partitions.csv
           LAST_OTA=$(grep -oE 'ota_[0-9]+' partitions.csv | tail -n 1 | cut -d'_' -f2)
           NEXT_OTA=$((LAST_OTA + 1))
-          echo "ext-app3, app, ota_${NEXT_OTA}, 0x9C0000, 0x200000," >> partitions.csv
+          echo "ext-app3, app, ota_${NEXT_OTA}, 0x9C0000, 0x300000," >> partitions.csv
           python3 "$GEN_PART" partitions.csv ./build/partitions_new.bin
       - uses: actions/upload-artifact@v4
         with:
