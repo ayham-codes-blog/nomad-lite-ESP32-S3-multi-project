@@ -1,0 +1,34 @@
+name: Build Nomad MultiBoot for ESP32-S3
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: arduino/setup-arduino-cli@v2
+      - run: |
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@3.3.3
+          arduino-cli lib install "ArduinoJson@7.3.0" "Async TCP@3.6.0" "LVGL@8.3.10" "SdFat@2.3.0"
+      - run: |
+          arduino-cli compile \
+            --fqbn esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi,CDCOnBoot=cdc \
+            --output-dir ./build \
+            firmware/JcorpNomadProject
+      - name: Append ext-app3 to Partition Table
+        run: |
+          GEN_PART=$(find ~/.arduino15 -name "gen_esp32part.py" | head -n 1)
+          python3 "$GEN_PART" "esp32-s3-0x8000-4KB (last).bin" partitions.csv
+          LAST_OTA=$(grep -oE 'ota_[0-9]+' partitions.csv | tail -n 1 | cut -d'_' -f2)
+          NEXT_OTA=$((LAST_OTA + 1))
+          echo "ext-app3, app, ota_${NEXT_OTA}, 0x9C0000, 0x200000," >> partitions.csv
+          python3 "$GEN_PART" partitions.csv ./build/partitions_new.bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Nomad-MultiBoot-Files
+          path: |
+            ./build/*.ino.bin
+            ./build/partitions_new.bin
+            
