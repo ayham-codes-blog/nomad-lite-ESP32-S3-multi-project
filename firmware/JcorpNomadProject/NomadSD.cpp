@@ -292,5 +292,5 @@ void nomadSDStatsPeek(NomadSDStats &out) { out = s_stats; }
 void nomadSDStats(NomadSDStats &out) { FsLockGuard lk; out = s_stats; }
 bool nomadSDCardInfo(NomadSDCardInfo &out) {
   FsLockGuard lk; memset(&out, 0, sizeof(out)); if (!s_cardInited) return false;
-  out.ok = true; out.bytes = cardSize(); out.freqKhz = 20000; out.busWidth = 1; out.sdhc = true; return true;
+  out.ok = true; out.bytes = NomadSD.cardSize(); out.freqKhz = 20000; out.busWidth = 1; out.sdhc = true; return true;
 }
