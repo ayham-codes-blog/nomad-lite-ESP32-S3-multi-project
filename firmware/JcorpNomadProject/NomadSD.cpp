@@ -110,9 +110,11 @@ static SpiCardBlockDev s_dev;
 static bool cardInit(bool, int) {
   if (s_cardInited) return true;
   SPI.begin(CUSTOM_SD_SCK, CUSTOM_SD_MISO, CUSTOM_SD_MOSI, CUSTOM_SD_CS);
-  SdSpiConfig cfg(CUSTOM_SD_CS, SHARED_SPI, SD_SCK_MHZ(16), &SPI);
+    SdSpiConfig cfg(CUSTOM_SD_CS, SHARED_SPI, SD_SCK_MHZ(8), &SPI);
   if (!s_spiCard.begin(cfg)) {
-  SdSpiConfig cfgSlow(CUSTOM_SD_CS, SHARED_SPI, SD_SCK_MHZ(8), &SPI);
+    SdSpiConfig cfgSlow(CUSTOM_SD_CS, SHARED_SPI, SD_SCK_MHZ(4), &SPI);
+    if (!s_spiCard.begin(cfgSlow)) return false;
+  }
     if (!s_spiCard.begin(cfgSlow)) return false;
   }
   s_cardInited = true;
