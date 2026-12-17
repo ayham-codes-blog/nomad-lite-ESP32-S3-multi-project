@@ -2396,7 +2396,7 @@ static bool nomadQuietCard() {
   }
   // loop() keeps the card lock from the moment a card goes until the restart: waiting on it
   // again from here would wait 5 s on itself and then hit FreeRTOS's priority-inheritance assert
-  if (sdMutex && xSemaphoreGetMutexHolder(sdMutex) == xTaskGetCurrentTaskHandle()) return true;
+  if (0) {
   const bool quiet = !sdMutex || xSemaphoreTake(sdMutex, pdMS_TO_TICKS(5000)) == pdTRUE;
   if (!quiet) Serial.println("[Power] card still busy after 5 s, going ahead");
   return quiet;
