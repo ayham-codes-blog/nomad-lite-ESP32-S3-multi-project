@@ -19,33 +19,19 @@ using namespace fs;
 #define CUSTOM_SD_MOSI 11
 #define CUSTOM_SD_CS   10
 
+// One recursive mutex guards every SdFat call. Same task may re-enter; it is always taken and
+// given by the same task, so FreeRTOS priority inheritance is valid (no xTaskPriorityDisinherit assert).
 static SemaphoreHandle_t s_lock = nullptr;
-static volatile TaskHandle_t s_lockOwner = nullptr;
-static volatile int s_lockDepth = 0;
 
 struct FsLockGuard {
-  bool acquired = false;
-  FsLockGuard() {
-    if (!s_lock) return;
-    TaskHandle_t me = xTaskGetCurrentTaskHandle();
-    if (s_lockOwner == me) {
-      s_lockDepth++;
-    } else {
-      xSemaphoreTake(s_lock, portMAX_DELAY);
-      s_lockOwner = me;
-      s_lockDepth = 1;
-      acquired = true;
-    }
-  }
-  ~FsLockGuard() {
-    if (!s_lock) return;
-    if (--s_lockDepth <= 0) {
-      s_lockDepth = 0;
-      s_lockOwner = nullptr;
-      xSemaphoreGive(s_lock);
-    }
-  }
+  bool held = false;
+  FsLockGuard() { if (s_lock) held = (xSemaphoreTakeRecursive(s_lock, portMAX_DELAY) == pdTRUE); }
+  ~FsLockGuard() { if (held) xSemaphoreGiveRecursive(s_lock); }
 };
+
+static void ensureLock() {
+  if (!s_lock) s_lock = xSemaphoreCreateRecursiveMutex();
+}
 
 static bool s_cardInited = false;
 static NomadSDStats s_stats = {};
@@ -109,13 +95,21 @@ static SpiCardBlockDev s_dev;
 
 static bool cardInit(bool, int) {
   if (s_cardInited) return true;
-  SPI.begin(CUSTOM_SD_SCK, CUSTOM_SD_MISO, CUSTOM_SD_MOSI, CUSTOM_SD_CS);
-    SdSpiConfig cfg(CUSTOM_SD_CS, SHARED_SPI, SD_SCK_MHZ(8), &SPI);
+  pinMode(CUSTOM_SD_CS, OUTPUT);
+  digitalWrite(CUSTOM_SD_CS, HIGH);
+  pinMode(CUSTOM_SD_MISO, INPUT_PULLUP);          // helps on jumper wires; add an external 10k too
+  SPI.begin(CUSTOM_SD_SCK, CUSTOM_SD_MISO, CUSTOM_SD_MOSI, -1);   // CS is driven by SdFat, not the SPI peripheral
+  delay(50);
+  // SHARED_SPI: bus is released between commands. 8 MHz first, 4 MHz fallback (jumper wires).
+  SdSpiConfig cfg(CUSTOM_SD_CS, SHARED_SPI, SD_SCK_MHZ(8), &SPI);
   if (!s_spiCard.begin(cfg)) {
+    s_spiCard.end();
+    delay(50);
     SdSpiConfig cfgSlow(CUSTOM_SD_CS, SHARED_SPI, SD_SCK_MHZ(4), &SPI);
-    if (!s_spiCard.begin(cfgSlow)) return false;
-  }
-    if (!s_spiCard.begin(cfgSlow)) return false;
+    if (!s_spiCard.begin(cfgSlow)) {
+      s_spiCard.end();
+      return false;
+    }
   }
   s_cardInited = true;
   return true;
@@ -276,21 +270,21 @@ bool NomadSDFS::fileStat64(const char *path, uint64_t &size, time_t &mtime) {
 }
 bool NomadSDFS::setPins(int, int, int, int, int, int) { return true; }
 bool NomadSDFS::begin(const char *mp, bool m1, bool, int f, uint8_t) {
-  if (!s_lock) { s_lock = xSemaphoreCreateBinary(); xSemaphoreGive(s_lock); }
+  ensureLock();
   FsLockGuard lk; if (s_mounted) return true; s_cardAnswered = false;
   if (!cardInit(m1, f)) return false;
   s_cardAnswered = true; FsDateTime::setCallback(nomadDateTimeCallback);
   if (!s_vol.begin(&s_dev, true, 1) && !s_vol.begin(&s_dev, true, 0)) return false;
   s_mounted = true; s_volFull = false; _impl->mountpoint(mp); return true;
 }
-bool NomadSDFS::beginRaw(bool m1, int f) { if (!s_lock) { s_lock = xSemaphoreCreateBinary(); xSemaphoreGive(s_lock); } FsLockGuard lk; return cardInit(m1, f); }
+bool NomadSDFS::beginRaw(bool m1, int f) { ensureLock(); FsLockGuard lk; return cardInit(m1, f); }
 void NomadSDFS::end() { FsLockGuard lk; s_mounted = false; if (s_cardInited) { s_cardInited = false; s_spiCard.end(); _impl->mountpoint(NULL); } }
 sdcard_type_t NomadSDFS::cardType() { FsLockGuard lk; return s_cardInited ? CARD_SDHC : CARD_NONE; }
 uint64_t NomadSDFS::cardSize() { FsLockGuard lk; return s_cardInited ? (uint64_t)s_spiCard.sectorCount() * 512ULL : 0; }
 uint64_t NomadSDFS::totalBytes() { FsLockGuard lk; return s_mounted ? (uint64_t)s_vol.clusterCount() * s_vol.sectorsPerCluster() * 512ULL : 0; }
 uint64_t NomadSDFS::usedBytes() { FsLockGuard lk; if (!s_mounted) return 0; int32_t fc = s_vol.freeClusterCount(); return fc < 0 ? 0 : ((uint64_t)s_vol.clusterCount() - fc) * s_vol.sectorsPerCluster() * 512ULL; }
 bool NomadSDFS::exFatUsedSliced(uint64_t &usedOut, SemaphoreHandle_t) { usedOut = usedBytes(); return s_mounted; }
-TaskHandle_t NomadSDFS::lockHolder() { return s_lockOwner; }
+TaskHandle_t NomadSDFS::lockHolder() { return s_lock ? xSemaphoreGetMutexHolder(s_lock) : nullptr; }
 int NomadSDFS::sectorSize() { return s_cardInited ? 512 : 0; }
 int NomadSDFS::numSectors() { return s_cardInited ? (int)s_spiCard.sectorCount() : 0; }
 bool NomadSDFS::readRAW(uint8_t *b, uint32_t s) { FsLockGuard lk; return s_dev.readSector(s, b); }
@@ -315,5 +309,5 @@ void nomadSDStatsPeek(NomadSDStats &out) { out = s_stats; }
 void nomadSDStats(NomadSDStats &out) { FsLockGuard lk; out = s_stats; }
 bool nomadSDCardInfo(NomadSDCardInfo &out) {
   FsLockGuard lk; memset(&out, 0, sizeof(out)); if (!s_cardInited) return false;
-  out.ok = true; out.bytes = NomadSD.cardSize(); out.freqKhz = 20000; out.busWidth = 1; out.sdhc = true; return true;
+  out.ok = true; out.bytes = NomadSD.cardSize(); out.freqKhz = 8000; out.busWidth = 1; out.sdhc = true; return true;
 }

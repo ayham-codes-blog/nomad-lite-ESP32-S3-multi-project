@@ -10,6 +10,8 @@
 // NomadScreen.cpp, so a USB-C board would get GPIO 48 and a dark screen. Edit the line
 // in NomadScreen.h or build with -DBOARD_USB_C=1 (tools/flash-nomad.sh --usbc).
 #include <Arduino.h>
+#include "esp_ota_ops.h"
+#include "esp_partition.h"
 #include <WiFi.h>
 #include <esp_netif.h>
 #include <esp_heap_caps.h>
@@ -57,7 +59,6 @@ extern "C" void nomadTcpPcbStats(uint32_t *now, uint32_t *peak, uint32_t *atCap,
 #include "esp32-hal-tinyusb.h"  // usb_persist_restart, for getting into ROM download mode
 #include "usb_mode.h"
 #include "boot_mode.h" // library for firmware switching
-#include <esp_ota_ops.h>
 #include "freertos/idf_additions.h"   // xTaskCreatePinnedToCoreWithCaps / vTaskDeleteWithCaps
 
 
@@ -2394,11 +2395,11 @@ static bool nomadQuietCard() {
     if (!waiting && !g_cfgWriting) break;
     delay(100);
   }
-  // loop() keeps the card lock from the moment a card goes until the restart: waiting on it
-  // again from here would wait 5 s on itself and then hit FreeRTOS's priority-inheritance assert
-  if (0) {
-  const bool quiet = !sdMutex || xSemaphoreTake(sdMutex, pdMS_TO_TICKS(5000)) == pdTRUE;
-  if (!quiet) Serial.println("[Power] card still busy after 5 s, going ahead");
+  // sdMutex is a binary semaphore (no owner), so waiting on a lock this task already holds
+  // just times out instead of asserting. Short wait, then go ahead.
+  if (!sdMutex) return true;
+  const bool quiet = xSemaphoreTake(sdMutex, pdMS_TO_TICKS(1500)) == pdTRUE;
+  if (!quiet) Serial.println("[Power] card still busy after 1.5 s, going ahead");
   return quiet;
 }
 
@@ -6794,16 +6795,14 @@ void setup() {
     }
 
 
-      screenBegin();
-    Serial.println("STEP 1: screenBegin OK"); Serial.flush();
-    const esp_partition_t *launcher = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, NULL);
-    if (launcher) esp_ota_set_boot_partition(launcher);
+    screenBegin();
+    {   // pressing RST returns to the Retro-Go launcher (ota_0 @ 0x10000)
+      const esp_partition_t *lp = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, NULL);
+      if (lp) esp_ota_set_boot_partition(lp);
+    }
     ui_init();
-    Serial.println("STEP 2: ui_init OK"); Serial.flush();
     mainInit();
-    Serial.println("STEP 3: mainInit OK"); Serial.flush();
     statusInit();
-    Serial.println("STEP 4: statusInit OK"); Serial.flush();
     // the Starting bar moves at each stage of setup(): screen, card, settings, network, server
     statusNow(SI_LOGO, ST_WORK, "Starting", nullptr, 5);
     delay(200);
@@ -6890,7 +6889,8 @@ Serial.println("SD Card initialized successfully!");
 
     // create a mutex to serialize SD card access (protect heavy reads/writes)
     if (!sdMutex) {
-      sdMutex = xSemaphoreCreateBinary(); xSemaphoreGive(sdMutex);
+      sdMutex = xSemaphoreCreateBinary();   // binary, not a mutex: no owner/priority-inheritance asserts
+      if (sdMutex) xSemaphoreGive(sdMutex);
       if (!indexBuildMutex) indexBuildMutex = xSemaphoreCreateMutex();
       if (!sdMutex) {
         Serial.println("[WARN] sdMutex creation failed; concurrent SD I/O may be unsafe");
