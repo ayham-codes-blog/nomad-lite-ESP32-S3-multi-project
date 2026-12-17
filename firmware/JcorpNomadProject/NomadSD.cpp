@@ -20,10 +20,31 @@ using namespace fs;
 #define CUSTOM_SD_CS   10
 
 static SemaphoreHandle_t s_lock = nullptr;
+static volatile TaskHandle_t s_lockOwner = nullptr;
+static volatile int s_lockDepth = 0;
 
 struct FsLockGuard {
-  FsLockGuard() { if (s_lock) xSemaphoreTakeRecursive(s_lock, portMAX_DELAY); }
-  ~FsLockGuard() { if (s_lock) xSemaphoreGiveRecursive(s_lock); }
+  bool acquired = false;
+  FsLockGuard() {
+    if (!s_lock) return;
+    TaskHandle_t me = xTaskGetCurrentTaskHandle();
+    if (s_lockOwner == me) {
+      s_lockDepth++;
+    } else {
+      xSemaphoreTake(s_lock, portMAX_DELAY);
+      s_lockOwner = me;
+      s_lockDepth = 1;
+      acquired = true;
+    }
+  }
+  ~FsLockGuard() {
+    if (!s_lock) return;
+    if (--s_lockDepth <= 0) {
+      s_lockDepth = 0;
+      s_lockOwner = nullptr;
+      xSemaphoreGive(s_lock);
+    }
+  }
 };
 
 static bool s_cardInited = false;
@@ -253,14 +274,14 @@ bool NomadSDFS::fileStat64(const char *path, uint64_t &size, time_t &mtime) {
 }
 bool NomadSDFS::setPins(int, int, int, int, int, int) { return true; }
 bool NomadSDFS::begin(const char *mp, bool m1, bool, int f, uint8_t) {
-  if (!s_lock) s_lock = xSemaphoreCreateRecursiveMutex();
+  if (!s_lock) { s_lock = xSemaphoreCreateBinary(); xSemaphoreGive(s_lock); }
   FsLockGuard lk; if (s_mounted) return true; s_cardAnswered = false;
   if (!cardInit(m1, f)) return false;
   s_cardAnswered = true; FsDateTime::setCallback(nomadDateTimeCallback);
   if (!s_vol.begin(&s_dev, true, 1) && !s_vol.begin(&s_dev, true, 0)) return false;
   s_mounted = true; s_volFull = false; _impl->mountpoint(mp); return true;
 }
-bool NomadSDFS::beginRaw(bool m1, int f) { if (!s_lock) s_lock = xSemaphoreCreateRecursiveMutex(); FsLockGuard lk; return cardInit(m1, f); }
+bool NomadSDFS::beginRaw(bool m1, int f) { if (!s_lock) { s_lock = xSemaphoreCreateBinary(); xSemaphoreGive(s_lock); FsLockGuard lk; return cardInit(m1, f); }
 void NomadSDFS::end() { FsLockGuard lk; s_mounted = false; if (s_cardInited) { s_cardInited = false; s_spiCard.end(); _impl->mountpoint(NULL); } }
 sdcard_type_t NomadSDFS::cardType() { FsLockGuard lk; return s_cardInited ? CARD_SDHC : CARD_NONE; }
 uint64_t NomadSDFS::cardSize() { FsLockGuard lk; return s_cardInited ? (uint64_t)s_spiCard.sectorCount() * 512ULL : 0; }
