@@ -6794,12 +6794,16 @@ void setup() {
     }
 
 
-    screenBegin();
-const esp_partition_t *launcher = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, NULL);
-if (launcher) esp_ota_set_boot_partition(launcher); 
+      screenBegin();
+    Serial.println("STEP 1: screenBegin OK"); Serial.flush();
+    const esp_partition_t *launcher = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, NULL);
+    if (launcher) esp_ota_set_boot_partition(launcher);
     ui_init();
+    Serial.println("STEP 2: ui_init OK"); Serial.flush();
     mainInit();
+    Serial.println("STEP 3: mainInit OK"); Serial.flush();
     statusInit();
+    Serial.println("STEP 4: statusInit OK"); Serial.flush();
     // the Starting bar moves at each stage of setup(): screen, card, settings, network, server
     statusNow(SI_LOGO, ST_WORK, "Starting", nullptr, 5);
     delay(200);
