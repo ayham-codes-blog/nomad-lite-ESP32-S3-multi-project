@@ -265,6 +265,9 @@ String humanSize(size_t bytes);
 extern void usb_setup();
 extern void usb_loop();
 #define BOOT_BUTTON_PIN 0
+#ifndef NOMAD_HOME_HOLD_MS
+#define NOMAD_HOME_HOLD_MS 2000   // hold BOOT this long: back to the boot menu
+#endif
 #include <vector>
 #include <algorithm>
 #include <atomic>
@@ -2380,12 +2383,19 @@ static void nomadKeepReserve() {
 // phone gets out first (a handler that restarts itself never sends it), settings still
 // waiting in the queue reach the card, and nothing is part way through a write when the
 // power state changes. Handlers only ask; nomadPowerTick() in loop() does it.
-enum : uint8_t { NOMAD_PWR_NONE = 0, NOMAD_PWR_RESTART, NOMAD_PWR_USB, NOMAD_PWR_OFF };
+enum : uint8_t { NOMAD_PWR_NONE = 0, NOMAD_PWR_RESTART, NOMAD_PWR_USB, NOMAD_PWR_OFF, NOMAD_PWR_HOME };
 static volatile uint8_t g_powerAction = NOMAD_PWR_NONE;
 static volatile uint32_t g_powerAt = 0;
 static void nomadRequestPower(uint8_t what, uint32_t afterMs) {
   g_powerAt = millis() + afterMs;
   g_powerAction = what;
+}
+// setup() points the next boot at the boot menu, so a power cycle or a crash goes there. A restart
+// that Nomad asks for itself (Restart, USB mode, a WiFi Mode change) must come back into Nomad, so
+// it points the next boot at this app first.
+static void nomadBootSelf() {
+  const esp_partition_t *me = esp_ota_get_running_partition();
+  if (me) esp_ota_set_boot_partition(me);
 }
 // Queued settings written, then the card lock taken and kept: from here to the restart no
 // task can start a write. True when the card was quiet in time.
@@ -2720,6 +2730,18 @@ bool mountSDCard() {
 static void nomadSDBootCheck() {
   static const char *const dirs[] = { "/.system-index", "/config", "/Movies", "/Shows", "/Music",
                                       "/Books", "/Gallery", "/Files", "/Games", "/Cookbook", "/Workshop", nullptr };
+  // A zero-byte FILE called .system-index sat at the card root in the last log, which is why every
+  // index write failed. Nomad needs a folder of that name: remove the file, make the folder.
+  if (SD_MMC.exists("/.system-index")) {
+    File f = SD_MMC.open("/.system-index");
+    const bool isDir = f && f.isDirectory();
+    if (f) f.close();
+    if (!isDir) {
+      const bool gone = SD_MMC.remove("/.system-index");
+      const bool made = gone && SD_MMC.mkdir("/.system-index");
+      Serial.printf("[SD] /.system-index was a file, not a folder: removed=%s, folder created=%s\n", gone ? "yes" : "NO", made ? "yes" : "NO");
+    }
+  }
   for (int i = 0; dirs[i]; i++) {
     if (!SD_MMC.exists(dirs[i])) {
       const bool ok = SD_MMC.mkdir(dirs[i]);
@@ -2784,6 +2806,7 @@ static void nomadCardTick() {
       Serial.println("[SD] The card is back: restarting");
       lvglSendStatus(SI_CARD, ST_GOOD, "Card found", "Restarting", -1, SF_SPIN);
       delay(1200);
+      nomadBootSelf();
       ESP.restart();
     }
     return;
@@ -2810,7 +2833,7 @@ static void nomadCardTick() {
     sdErrorFlag = false;           // the open that failed was a one-off
     return;
   }
-  if (++misses < 4) {      // four failed looks, each after a card re-init, before "gone"
+  if (++misses < 15) {     // fifteen failed looks (about 15 s), each after card re-inits, before "gone"
     if (sdMutex) xSemaphoreGive(sdMutex);
     lastLook = now - 4000;         // once more in a second
     return;
@@ -5582,6 +5605,8 @@ void apAdvertiseDns() {
 // Try to join settings.staSSID. Runs in setup() before any background task, so
 // pumping LVGL directly here is safe. Returns false on timeout/auth failure and
 // leaves the radio OFF so the caller can bring up the hotspot cleanly.
+static void nomadStaSaveIp();
+static void nomadStaApplySavedIp();
 bool startStationMode() {
   statusNow(SI_WIFI, ST_WORK, "Joining WiFi", settings.staSSID.c_str(), -1, SF_SPIN, "Hold for hotspot");
   webLogf("info", "WiFi Mode: joining network '%s'%s", settings.staSSID.c_str(),
@@ -5592,6 +5617,7 @@ bool startStationMode() {
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);        // modem sleep adds latency to every request
   WiFi.setAutoReconnect(true); // ride out router reboots without user action
+  nomadStaApplySavedIp();      // the same address as last time on this network
   WiFi.begin(settings.staSSID.c_str(), settings.staPassword.length() ? settings.staPassword.c_str() : NULL);
 
   const unsigned long JOIN_TIMEOUT_MS = 20000;
@@ -5619,6 +5645,7 @@ bool startStationMode() {
     g_staFailReason = "";
     webLogf("success", "WiFi Mode: joined '%s' - IP %s/%d", settings.staSSID.c_str(),
             WiFi.localIP().toString().c_str(), maskToCidr(WiFi.subnetMask()));
+    nomadStaSaveIp();
     return true;
   } else {
     switch (WiFi.status()) {
@@ -5779,7 +5806,13 @@ void startNetwork() {
   // DLNA discovery. The HTTP routes are registered with the rest of the server.
   // This binds the SSDP multicast listener on whichever netif just came up.
   dlnaSetEnabled(settings.dlnaEnabled && !g_safeMode);   // safe mode: TV support waits for a normal start
-  if (g_lowPower) WiFi.setTxPower(WIFI_POWER_11dBm);     // power dips: the radio is the big draw
+  // The radio is the big current draw. Full power is rarely needed with the phone next to the board,
+  // and the SD card was seen dropping out right when the first client joined. Build with
+  // -DNOMAD_WIFI_TX_POWER=WIFI_POWER_19_5dBm to get full range back.
+#ifndef NOMAD_WIFI_TX_POWER
+#define NOMAD_WIFI_TX_POWER WIFI_POWER_11dBm
+#endif
+  WiFi.setTxPower(g_lowPower ? WIFI_POWER_8_5dBm : NOMAD_WIFI_TX_POWER);
   dlnaRestart();
   webLogf("info", "DLNA TV support %s", settings.dlnaEnabled && !g_safeMode ? "enabled" : "disabled");
 
@@ -6472,7 +6505,7 @@ static void sendSdFile(AsyncWebServerRequest *request, const String &filePath, c
                        const char *cacheControl, bool cors = false, bool gzSibling = false) {
     if (mime == "text/html") {
         const int page = pageIndexForFile(filePath);
-        if (page >= 0 && (g_hiddenMask & (1u << page))) { sendPageOff(request, page); return; }
+        if (page >= 0 && (g_hiddenMask & (1u << page)) && !(isAdminAuthRequired() && checkAdminAuth(request))) { sendPageOff(request, page); return; }
         usageNotePage(page);
     }
     const String cardPath = gzSibling ? filePath + ".gz" : filePath;
@@ -6802,12 +6835,191 @@ static String nomadUploadTarget(AsyncWebServerRequest *request, const String &fi
 // once the window has passed, the boot target is set back to the launcher (ota_0), so RST
 // returns to Retro-Go. Set to 0 for the old behaviour (launcher right away, no crash report).
 #ifndef NOMAD_CRASH_WINDOW_SEC
-#define NOMAD_CRASH_WINDOW_SEC 300
+#define NOMAD_CRASH_WINDOW_SEC 0
+#endif
+// Where a power cycle, a crash or the button sends the board: the partition with this label in the
+// table ("boot-menu"), or the launcher (ota_0) if there is none. Build with
+// -DNOMAD_HOME_LABEL=\"launcher\" to go straight to the Retro-Go launcher instead.
+#ifndef NOMAD_HOME_LABEL
+#define NOMAD_HOME_LABEL "boot-menu"
 #endif
 static void nomadReturnToLauncher(const char *why) {
-  const esp_partition_t *lp = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, NULL);
+  const char *which = NOMAD_HOME_LABEL;
+  const esp_partition_t *lp = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, NOMAD_HOME_LABEL);
+  if (!lp) { lp = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, NULL); which = "launcher"; }
   const esp_err_t e = lp ? esp_ota_set_boot_partition(lp) : ESP_ERR_NOT_FOUND;
-  Serial.printf("[BOOT] next boot = launcher (%s) err=%d uptime=%lus\n", why, (int)e, (unsigned long)(millis() / 1000));
+  Serial.printf("[BOOT] next boot = %s (%s) err=%d uptime=%lus\n", which, why, (int)e, (unsigned long)(millis() / 1000));
+}
+
+// ---- fixed IP in WiFi Mode -----------------------------------------------------------------
+// The address the router gave Nomad is kept in /config/sta-ip.txt (network name, address, gateway,
+// mask, DNS) and asked for again on the next start of the same network, so it stops changing.
+// Delete the file to go back to a fresh address every time.
+static const char *STA_IP_FILE = "/config/sta-ip.txt";
+static void nomadStaSaveIp() {
+  const String s = settings.staSSID + "\n" + WiFi.localIP().toString() + "\n" + WiFi.gatewayIP().toString() + "\n" +
+                   WiFi.subnetMask().toString() + "\n" + WiFi.dnsIP().toString() + "\n";
+  String old;
+  { File f = SD_MMC.open(STA_IP_FILE); if (f) { old = f.readString(); f.close(); } }
+  if (old == s) return;
+  File f = SD_MMC.open(STA_IP_FILE, FILE_WRITE);
+  if (f) { f.print(s); f.close(); Serial.printf("[WiFiMode] kept %s as this network's address\n", WiFi.localIP().toString().c_str()); }
+}
+static void nomadStaApplySavedIp() {
+  File f = SD_MMC.open(STA_IP_FILE);
+  if (!f) return;
+  String v[5];
+  for (int i = 0; i < 5; i++) { v[i] = f.readStringUntil('\n'); v[i].trim(); }
+  f.close();
+  if (v[0] != settings.staSSID) return;
+  IPAddress ip, gw, mask, dns;
+  if (!ip.fromString(v[1]) || !gw.fromString(v[2]) || !mask.fromString(v[3])) return;
+  if (!dns.fromString(v[4]) || dns == IPAddress(0, 0, 0, 0)) dns = gw;
+  WiFi.config(ip, gw, mask, dns);
+  Serial.printf("[WiFiMode] asking for the same address as last time: %s\n", v[1].c_str());
+}
+
+// ---- connected devices (admin): list, kick, block ------------------------------------------
+static const char *BLOCK_FILE = "/config/blocked.txt";
+#define NOMAD_MAX_BLOCKED 16
+static uint8_t g_blocked[NOMAD_MAX_BLOCKED][6];
+static uint8_t g_blockedN = 0;
+static String macStr(const uint8_t *m) {
+  char b[18]; snprintf(b, sizeof(b), "%02X:%02X:%02X:%02X:%02X:%02X", m[0], m[1], m[2], m[3], m[4], m[5]); return String(b);
+}
+static bool macParse(const String &s, uint8_t *m) {
+  unsigned v[6];
+  if (sscanf(s.c_str(), "%x:%x:%x:%x:%x:%x", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]) != 6) return false;
+  for (int i = 0; i < 6; i++) m[i] = (uint8_t)v[i];
+  return true;
+}
+static bool macBlocked(const uint8_t *m) {
+  for (int i = 0; i < g_blockedN; i++) if (!memcmp(g_blocked[i], m, 6)) return true;
+  return false;
+}
+static void blockedSave() {
+  String out;
+  for (int i = 0; i < g_blockedN; i++) { out += macStr(g_blocked[i]); out += '\n'; }
+  if (sdMutex && xSemaphoreTake(sdMutex, pdMS_TO_TICKS(1500)) != pdTRUE) return;
+  File f = SD_MMC.open(BLOCK_FILE, FILE_WRITE);
+  if (f) { f.print(out); f.close(); }
+  if (sdMutex) xSemaphoreGive(sdMutex);
+}
+static void blockedLoad() {
+  g_blockedN = 0;
+  File f = SD_MMC.open(BLOCK_FILE);
+  if (!f) return;
+  while (f.available() && g_blockedN < NOMAD_MAX_BLOCKED) {
+    String l = f.readStringUntil('\n'); l.trim();
+    uint8_t m[6];
+    if (macParse(l, m)) memcpy(g_blocked[g_blockedN++], m, 6);
+  }
+  f.close();
+}
+static void kickMac(const uint8_t *mac) {
+  uint16_t aid = 0;
+  if (esp_wifi_ap_get_sta_aid(mac, &aid) == ESP_OK && aid) esp_wifi_deauth_sta(aid);
+}
+
+static const char NOMAD_DEVICES_PAGE[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Nomad devices</title>
+<style>:root{color-scheme:light dark;font-family:system-ui,sans-serif}body{margin:0;padding:16px;max-width:640px;margin:auto}
+h1{font-size:20px}.card{border:1px solid #8884;border-radius:12px;padding:12px;margin:10px 0}
+.row{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 0;border-top:1px solid #8883}
+.row:first-child{border-top:0}small{opacity:.7}button{font:inherit;padding:8px 12px;border-radius:8px;border:1px solid #8886;background:#8881}
+.bad{color:#d33}.top{display:flex;gap:8px;flex-wrap:wrap}</style></head><body>
+<div class="top"><a href="/menu"><button>Menu</button></a><button onclick="load()">Refresh</button><button onclick="home()">Boot menu</button></div>
+<h1>Connected devices</h1><div id="net" class="card">Loading...</div>
+<div class="card"><b>Now connected</b><div id="list"></div></div>
+<div class="card"><b>Blocked</b><div id="blocked"></div></div><p id="msg"></p>
+<script>
+function H(){var h={'Content-Type':'application/x-www-form-urlencoded'};try{[localStorage,sessionStorage].forEach(function(s){
+for(var k in s){if(/token|admin|auth|session/i.test(k)){var v=s.getItem(k);if(v&&v.length<300){h.Authorization='Bearer '+v;h['X-Admin-Token']=v;}}}});}catch(e){}return h;}
+function api(p,b){return fetch(p,{method:b?'POST':'GET',headers:H(),credentials:'same-origin',body:b||undefined}).then(function(r){
+if(r.status==401){document.getElementById('msg').innerHTML='<span class="bad">Sign in on the Admin page first, then open this page again.</span>';throw 0}return r.json().catch(function(){return{}})})}
+function act(a,m){api('/api/devices/'+a,'mac='+encodeURIComponent(m)).then(load)}
+function home(){if(confirm('Go back to the boot menu now?'))api('/api/boot-menu','x=1')}
+function load(){api('/api/devices').then(function(d){
+document.getElementById('net').innerHTML='<b>'+d.mode+'</b><br><small>Address: <b>http://'+d.ip+'/</b></small>';
+var l='';d.devices.forEach(function(x){l+='<div class="row"><div>'+x.ip+' <small>'+x.mac+' &middot; '+x.rssi+' dBm'+(x.you?' &middot; this device':'')+'</small></div><div>'+
+(x.you?'':'<button onclick="act(\'kick\',\''+x.mac+'\')">Kick</button> <button onclick="act(\'block\',\''+x.mac+'\')">Block</button>')+'</div></div>'});
+document.getElementById('list').innerHTML=l||'<small>Nobody on the hotspot right now.</small>';
+var b='';d.blocked.forEach(function(m){b+='<div class="row"><div>'+m+'</div><button onclick="act(\'unblock\',\''+m+'\')">Unblock</button></div>'});
+document.getElementById('blocked').innerHTML=b||'<small>Nobody blocked.</small>'}).catch(function(){})}
+load();setInterval(load,8000);
+</script></body></html>)HTML";
+
+static void nomadDevicesRegister(AsyncWebServer &srv) {
+  blockedLoad();
+  // a blocked device is thrown out again the moment it joins
+  WiFi.onEvent([](arduino_event_id_t ev, arduino_event_info_t info) {
+    if (ev == ARDUINO_EVENT_WIFI_AP_STACONNECTED && macBlocked(info.wifi_ap_staconnected.mac))
+      esp_wifi_deauth_sta(info.wifi_ap_staconnected.aid);
+  });
+  srv.on("/devices", HTTP_GET, [](AsyncWebServerRequest *request) {
+    AsyncWebServerResponse *r = request->beginResponse(200, "text/html", NOMAD_DEVICES_PAGE);
+    r->addHeader("Cache-Control", "no-store");
+    request->send(r);
+  });
+  srv.on("/api/devices", HTTP_GET, [](AsyncWebServerRequest *request) {
+    if (!checkAdminAuth(request)) { request->send(401, "application/json", "{\"error\":\"Unauthorized\"}"); return; }
+    const uint32_t me = request->client() ? (uint32_t)request->client()->remoteIP() : 0;
+    wifi_sta_list_t sl; memset(&sl, 0, sizeof(sl));
+    esp_netif_sta_list_t nl; memset(&nl, 0, sizeof(nl));
+    if (g_staMode || esp_wifi_ap_get_sta_list(&sl) != ESP_OK) sl.num = 0;
+    else esp_netif_get_sta_list(&sl, &nl);
+    String j = String("{\"mode\":\"") + (g_staMode ? "WiFi Mode (joined your network)" : "Hotspot") + "\",\"ip\":\"" + nomadLocalIP().toString() + "\",\"devices\":[";
+    for (int i = 0; i < sl.num; i++) {
+      uint32_t ip = 0;
+      for (int k = 0; k < nl.num; k++) if (!memcmp(nl.sta[k].mac, sl.sta[i].mac, 6)) ip = nl.sta[k].ip.addr;
+      if (i) j += ",";
+      j += String("{\"mac\":\"") + macStr(sl.sta[i].mac) + "\",\"ip\":\"" + (ip ? IPAddress(ip).toString() : String("?")) + "\",\"rssi\":" + String((int)sl.sta[i].rssi) +
+           ",\"you\":" + ((ip && ip == me) ? "true" : "false") + "}";
+    }
+    j += "],\"blocked\":[";
+    for (int i = 0; i < g_blockedN; i++) { if (i) j += ","; j += "\"" + macStr(g_blocked[i]) + "\""; }
+    j += "]}";
+    request->send(200, "application/json", j);
+  });
+  srv.on("/api/devices/kick", HTTP_POST, [](AsyncWebServerRequest *request) {
+    if (!checkAdminAuth(request)) { request->send(401, "application/json", "{\"error\":\"Unauthorized\"}"); return; }
+    uint8_t m[6];
+    if (!macParse(nomadParamValue(request, "mac"), m)) { request->send(400, "application/json", "{\"error\":\"bad mac\"}"); return; }
+    kickMac(m);
+    request->send(200, "application/json", "{\"ok\":true}");
+  });
+  srv.on("/api/devices/block", HTTP_POST, [](AsyncWebServerRequest *request) {
+    if (!checkAdminAuth(request)) { request->send(401, "application/json", "{\"error\":\"Unauthorized\"}"); return; }
+    uint8_t m[6];
+    if (!macParse(nomadParamValue(request, "mac"), m)) { request->send(400, "application/json", "{\"error\":\"bad mac\"}"); return; }
+    if (!macBlocked(m) && g_blockedN < NOMAD_MAX_BLOCKED) { memcpy(g_blocked[g_blockedN++], m, 6); blockedSave(); }
+    kickMac(m);
+    request->send(200, "application/json", "{\"ok\":true}");
+  });
+  srv.on("/api/devices/unblock", HTTP_POST, [](AsyncWebServerRequest *request) {
+    if (!checkAdminAuth(request)) { request->send(401, "application/json", "{\"error\":\"Unauthorized\"}"); return; }
+    uint8_t m[6];
+    if (!macParse(nomadParamValue(request, "mac"), m)) { request->send(400, "application/json", "{\"error\":\"bad mac\"}"); return; }
+    for (int i = 0; i < g_blockedN; i++) if (!memcmp(g_blocked[i], m, 6)) { memmove(g_blocked[i], g_blocked[i + 1], (g_blockedN - i - 1) * 6); g_blockedN--; break; }
+    blockedSave();
+    request->send(200, "application/json", "{\"ok\":true}");
+  });
+  srv.on("/api/boot-menu", HTTP_POST, [](AsyncWebServerRequest *request) {
+    if (!checkAdminAuth(request)) { request->send(401, "application/json", "{\"error\":\"Unauthorized\"}"); return; }
+    webLogf("info", "Boot menu requested");
+    request->send(200, "text/plain", "Going back to the boot menu...");
+    nomadRequestPower(NOMAD_PWR_HOME, 600);
+  });
+  // Pages the admin turned off (Admin > Pages) are off for guests in full: the page AND the folder behind
+  // it, so typing /Files/... or /api/index?path=/Files gets a guest nothing. A signed-in admin passes.
+  srv.addMiddleware([](AsyncWebServerRequest *request, ArMiddlewareNext next) {
+    if (g_hiddenMask && isAdminAuthRequired()) {
+      uint32_t bit = pageBitForPath(request->url());
+      if (!bit && request->hasParam("path")) bit = pageBitForPath(request->getParam("path")->value());
+      if ((bit & g_hiddenMask) && !checkAdminAuth(request)) { request->send(403, "text/plain", "Not available"); return; }
+    }
+    next();
+  });
 }
 
 void setup() {
@@ -8297,6 +8509,7 @@ server.on("/api/wifi-scan", HTTP_GET, [](AsyncWebServerRequest *request){
     nomadRequestPower(NOMAD_PWR_RESTART, 600);   // from loop(), once this reply has left
   });
 
+  nomadDevicesRegister(server);
   server.on("/cpu-temp", HTTP_GET, [](AsyncWebServerRequest *request){
     request->send(200, "application/json", String("{\"temperature\":") + currentTempC + "}");
   });
@@ -9118,18 +9331,16 @@ void loop() {
       // held low for 40 ms is a press (a knock or a static click on the pin is shorter), and
       // one press asks once
       static uint32_t lowSince = 0;
-      // with no card, USB mode has nothing to offer: the button waits for the card
-      if (!g_cardLost && digitalRead(BOOT_BUTTON_PIN) == LOW) {
+      // Hold BOOT for NOMAD_HOME_HOLD_MS: back to the boot menu (works with or without a card).
+      // A short tap is USB mode, as before, but acted on at release so a long hold never starts it.
+      // (The 3 s "hotspot now" hold in WiFi Mode moved to this hold; holding BOOT while Nomad starts,
+      // or the Back to hotspot button in Admin, still gets the hotspot.)
+      if (digitalRead(BOOT_BUTTON_PIN) == LOW) {
         if (!lowSince) lowSince = millis() | 1;
-        const uint32_t held = millis() - lowSince;
-        if (!bootButtonPressed && !g_staMode && held >= 40) { bootButtonPressed = true; nomadRequestPower(NOMAD_PWR_USB, 0); }
-        // WiFi Mode: a 3 s hold is "hotspot now" (a tap still means USB mode, on release)
-        if (!bootButtonPressed && g_staMode && held >= 3000) {
-          bootButtonPressed = true;
-          nomadHotspotThisPowerCycle("the button was held", "Starting hotspot", nullptr);
-        }
+        if (!bootButtonPressed && millis() - lowSince >= NOMAD_HOME_HOLD_MS) { bootButtonPressed = true; nomadRequestPower(NOMAD_PWR_HOME, 0); }
       } else {
-        if (lowSince && !bootButtonPressed && g_staMode && millis() - lowSince >= 40) nomadRequestPower(NOMAD_PWR_USB, 0);
+        // with no card, USB mode has nothing to offer: the button waits for the card
+        if (lowSince && !bootButtonPressed && !g_cardLost && millis() - lowSince >= 40) nomadRequestPower(NOMAD_PWR_USB, 0);
         lowSince = 0;
         bootButtonPressed = false;
       }
@@ -9150,6 +9361,8 @@ void loop() {
       g_powerAction = NOMAD_PWR_NONE;
       if (what == NOMAD_PWR_USB) statusBeforeRestart(SI_USB, "USB mode");
       else if (what == NOMAD_PWR_RESTART) statusBeforeRestart(SI_REFRESH, "Restarting");
+      else if (what == NOMAD_PWR_HOME) statusBeforeRestart(SI_REFRESH, "Boot menu");
+      if (what == NOMAD_PWR_RESTART || what == NOMAD_PWR_USB) nomadBootSelf();
       nomadFirmwareBeforeRestart();
       nomadClockSave();   // queued: nomadQuietCard() lets the writer finish it
       nomadQuietCard();
@@ -9175,6 +9388,7 @@ void loop() {
         esp_deep_sleep_start();
       }
       if (what == NOMAD_PWR_USB) set_boot_mode(USB_MODE);
+      if (what == NOMAD_PWR_HOME) nomadReturnToLauncher("boot menu requested");
       ESP.restart();
     }
     // deferred restart after a WiFi Mode change: gives the config writer time to
@@ -9182,6 +9396,7 @@ void loop() {
     if (g_wifiModeRestartAt && (int32_t)(millis() - g_wifiModeRestartAt) > 0) {
       g_wifiModeRestartAt = 0;
       Serial.println("[WiFiMode] Applying WiFi mode change -> restart");
+      nomadBootSelf();
       statusBeforeRestart(SI_REFRESH, "Restarting");
       nomadClockSave();
       nomadFirmwareBeforeRestart();   // (also the restart into a new image after apply: nothing to keep then unless this one is new too)

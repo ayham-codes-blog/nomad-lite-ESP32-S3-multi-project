@@ -89,7 +89,7 @@ static bool spiCardBegin() {
   }
   pinMode(CUSTOM_SD_CS, OUTPUT);
   digitalWrite(CUSTOM_SD_CS, HIGH);
-  for (uint8_t i = s_clkIdx; i < kSdMhzN; i++) {
+  for (uint8_t i = s_clkIdx; i < kSdMhzN && (i <= s_clkIdx || !s_mounted); i++) {   // walk down only while first mounting
     s_sdSpi.end();
     s_sdSpi.begin(CUSTOM_SD_SCK, CUSTOM_SD_MISO, CUSTOM_SD_MOSI, -1);   // CS is driven by SdFat
     // pull-up on MISO (applied after the pin is routed): a loose wire then reads as 0xFF, not noise
@@ -120,16 +120,20 @@ static bool cardRecoverLocked(int attempt) {
   const uint32_t now = millis();
   if ((int32_t)(s_noRetryUntil - now) > 0) return false;
   if (attempt == 1 && s_cardInited) { busResync(); delay(3); return true; }
-  if (now - s_lastRecoverMs < 60000) s_recentRecov++; else s_recentRecov = 1;
-  s_lastRecoverMs = now;
-  if ((attempt >= 3 || s_recentRecov >= 3) && s_clkIdx + 1 < kSdMhzN) { s_clkIdx++; s_recentRecov = 0; }
   s_cardInited = false;
   s_spiCard.end();
-  delay(20);
-  const bool ok = spiCardBegin();
+  delay(attempt >= 3 ? 250 : 60);          // give a sagging supply time to come back before the next init
+  bool ok = spiCardBegin();
+  if (!ok) { delay(300); ok = spiCardBegin(); }    // one more go after a longer settle
   s_cardInited = ok;
-  if (ok) s_recoveries++;
-  else s_noRetryUntil = millis() + 2000;
+  if (ok) {
+    s_recoveries++;
+    if (now - s_lastRecoverMs < 60000) s_recentRecov++; else s_recentRecov = 1;
+    s_lastRecoverMs = now;
+    if (s_recentRecov >= 3 && s_clkIdx + 1 < kSdMhzN) { s_clkIdx++; s_recentRecov = 0; }   // takes effect at the next init
+  } else {
+    s_noRetryUntil = millis() + 1500;
+  }
   return ok;
 }
 
@@ -138,7 +142,10 @@ public:
   bool isBusy() override { return s_cardInited ? s_spiCard.isBusy() : false; }
   bool readSector(uint32_t sector, uint8_t *dst) override { return readSectors(sector, dst, 1); }
   bool readSectors(uint32_t sector, uint8_t *dst, size_t ns) override {
-    if (!s_cardInited && !(s_mounted && cardRecoverLocked(2))) return false;
+    if (!s_cardInited && !(s_mounted && cardRecoverLocked(2))) {
+      s_stats.readErrors++; s_stats.lastErrorMs = millis();   // card not answering: callers must say "busy", not "not found"
+      return false;
+    }
     if (s_sectors && (uint64_t)sector + ns > s_sectors) return false;      // past the end: not a bus fault
     const int64_t t0 = esp_timer_get_time();
     bool ok = rawRead(sector, dst, ns);
@@ -161,7 +168,10 @@ public:
   }
   bool writeSector(uint32_t sector, const uint8_t *src) override { return writeSectors(sector, src, 1); }
   bool writeSectors(uint32_t sector, const uint8_t *src, size_t ns) override {
-    if (!s_cardInited && !(s_mounted && cardRecoverLocked(2))) return false;
+    if (!s_cardInited && !(s_mounted && cardRecoverLocked(2))) {
+      s_stats.writeErrors++; s_stats.lastErrorMs = millis();
+      return false;
+    }
     if (s_sectors && (uint64_t)sector + ns > s_sectors) return false;
     bool ok = rawWrite(sector, src, ns);
     for (int attempt = 1; !ok && attempt <= 3; attempt++) {
@@ -316,6 +326,24 @@ private:
   mutable FsFile _f; String _path; String _name; bool _append = false;
 };
 
+// Finds a top-level entry by walking the root listing, case-insensitively. Used only when opening
+// it by name failed: the boot log showed empty template folders that list fine but do not open by name.
+static FsFile scanRootFor(const String &path) {
+  if (path.length() < 2 || path.indexOf('/', 1) >= 0) return FsFile();
+  FsFile root;
+  if (!root.open(&s_vol, "/", O_RDONLY)) return FsFile();
+  String want = path.substring(1);
+  root.rewind();
+  FsFile child;
+  char nb[256];
+  while (child.openNext(&root, O_RDONLY)) {
+    nb[0] = 0; child.getName(nb, sizeof(nb));
+    if (want.equalsIgnoreCase(nb)) return child;
+    child.close();
+  }
+  return FsFile();
+}
+
 class NomadFSImpl : public FSImpl {
 public:
   FileImplPtr open(const char *path, const char *mode, const bool create) override {
@@ -324,14 +352,32 @@ public:
     (void)create;
     if (of & O_CREAT) {   // a write always makes its folder (the library default is create=false)
       int idx = p.lastIndexOf('/');
-      if (idx > 0) { String parent = p.substring(0, idx); if (!s_vol.exists(parent.c_str())) s_vol.mkdir(parent.c_str(), true); }
+      if (idx > 0) {
+        String parent = p.substring(0, idx);
+        FsFile pf = s_vol.open(parent.c_str(), O_RDONLY);
+        const bool there = pf.isOpen();
+        const bool isFolder = there && pf.isDir();
+        const bool emptyFile = there && !isFolder && pf.fileSize() == 0;
+        pf.close();
+        if (emptyFile) {   // an empty FILE where a folder belongs (seen as /.system-index): replace it
+          FsFile rf;
+          if (rf.open(&s_vol, parent.c_str(), O_WRONLY)) rf.remove();
+          s_vol.mkdir(parent.c_str(), true);
+        } else if (!there) {
+          s_vol.mkdir(parent.c_str(), true);
+        }
+      }
     }
     FsFile f = s_vol.open(p.c_str(), of);
+    if (!f.isOpen() && of == O_RDONLY) {
+      FsFile hit = scanRootFor(p);
+      if (hit.isOpen()) return FileImplPtr(new NomadFileImpl(std::move(hit), p, false));
+    }
     if (!f.isOpen()) return FileImplPtr();
     if (of & O_TRUNC) s_volFull = false;
     return FileImplPtr(new NomadFileImpl(std::move(f), p, (of & O_APPEND) != 0));
   }
-  bool exists(const char *path) override { FsLockGuard lk; if (!s_mounted) return false; String p = normalizePath(path); return (p == "/") ? true : s_vol.exists(p.c_str()); }
+  bool exists(const char *path) override { FsLockGuard lk; if (!s_mounted) return false; String p = normalizePath(path); if (p == "/") return true; if (s_vol.exists(p.c_str())) return true; FsFile hit = scanRootFor(p); const bool found = hit.isOpen(); hit.close(); return found; }
   bool rename(const char *a, const char *b) override { FsLockGuard lk; return s_mounted && s_vol.rename(normalizePath(a).c_str(), normalizePath(b).c_str()); }
   bool remove(const char *path) override {
     FsLockGuard lk; if (!s_mounted) return false;
