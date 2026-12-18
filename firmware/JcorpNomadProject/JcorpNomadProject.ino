@@ -13,6 +13,7 @@
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
 #include <WiFi.h>
+#include <esp_wifi_ap_get_sta_list.h>
 #include <esp_netif.h>
 #include <esp_heap_caps.h>
 #include <AsyncTCP.h>
@@ -6965,9 +6966,9 @@ static void nomadDevicesRegister(AsyncWebServer &srv) {
     if (!checkAdminAuth(request)) { request->send(401, "application/json", "{\"error\":\"Unauthorized\"}"); return; }
     const uint32_t me = request->client() ? (uint32_t)request->client()->remoteIP() : 0;
     wifi_sta_list_t sl; memset(&sl, 0, sizeof(sl));
-    esp_netif_sta_list_t nl; memset(&nl, 0, sizeof(nl));
-    if (g_staMode || esp_wifi_ap_get_sta_list(&sl) != ESP_OK) sl.num = 0;
-    else esp_netif_get_sta_list(&sl, &nl);
+    wifi_sta_mac_ip_list_t nl; memset(&nl, 0, sizeof(nl));
+    if (esp_wifi_ap_get_sta_list(&sl) != ESP_OK) sl.num = 0;
+    else esp_wifi_ap_get_sta_list_with_ip(&sl, &nl);
     String j = String("{\"mode\":\"") + (g_staMode ? "WiFi Mode (joined your network)" : "Hotspot") + "\",\"ip\":\"" + nomadLocalIP().toString() + "\",\"devices\":[";
     for (int i = 0; i < sl.num; i++) {
       uint32_t ip = 0;
